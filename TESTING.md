@@ -23,6 +23,7 @@ V0.3 在 V0.2 基础上增加托盘/设置窗口/运行时音量，并修复三�
 | 关闭窗口隐藏、托盘左键恢复 | PASS |
 | 托盘右键菜单 | PASS（截图 `reports/screenshots/tray-menu.png`） |
 | 音量 20%→50%→静音→取消静音，播放不中断 | PASS（状态计时连续） |
+| 设备下拉框选择 CABLE Input 并接收 tone | PASS |
 | 配置保存/读取/损坏提示 | PASS |
 | 高 DPI（150%）窗口 | PASS（截图无重叠） |
 | 真实双机、2 小时墙钟、游戏帧时间、USB 拔插 | `NOT TESTED` |
@@ -69,6 +70,7 @@ V0.3 在 V0.2 基础上增加托盘/设置窗口/运行时音量，并修复三�
 11. 保存配置：程序目录生成 `config.ini`；重启后端口/音量/模式恢复。
 12. 损坏配置（`receiver.port=not-a-port`）：启动后状态和提示显示 `配置：line 2: bad port ...; using the default`，程序继续运行。
 13. 高 DPI 150%：截图 742×1031，控件无重叠、文字完整。
+14. 设备选择：下拉框枚举 8 个播放设备；选择 `CABLE Input (VB-Audio Virtual Cable)` 启动，CLI tone 打流后状态为“正在接收音频 · 00:03”。默认设备路径也已单独验证。
 
 ### 0.3 V0.3 性能
 
