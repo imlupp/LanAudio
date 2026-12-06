@@ -107,8 +107,9 @@ impl Error {
 
 /// An open playback stream on one device.
 pub struct Sink {
-    client: AudioClient,
+    /// The render interface is released before the client that owns it.
     render: AudioRenderClient,
+    client: AudioClient,
     event: Handle,
     /// Frames the device's buffer holds.
     pub frames: u32,
@@ -120,6 +121,9 @@ pub struct Sink {
     pub kind: Output,
     /// Frames per second the stream plays at.
     pub rate: u32,
+    /// The device's mix format as it was when the stream was opened, when it
+    /// was a format we understand. A change means a new stream is needed.
+    pub mix: Option<Format>,
     /// Id of the device, so that we can tell when it is no longer the one to use.
     pub id: String,
     /// Name of the device, for the console.
@@ -135,6 +139,7 @@ impl Sink {
         let id = device.get_id()?;
         let mut client = device.get_iaudioclient()?;
         let mix = client.get_mixformat()?;
+        let mix_format = Format::from_mix_format(&mix).ok();
 
         // The device's own format if we can write it, otherwise float stereo
         // at the wire rate, letting the engine do the conversion.
@@ -169,14 +174,15 @@ impl Sink {
         let render = client.get_audiorenderclient()?;
 
         Ok(Self {
-            client,
             render,
+            client,
             event,
             frames,
             period,
             channels,
             kind,
             rate,
+            mix: mix_format,
             id,
             name,
         })
@@ -228,6 +234,14 @@ impl Sink {
             self.frames as u64 * 1000 / self.rate as u64,
             self.period
         )
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        // Release the device's stream before the COM interfaces go. Stopping
+        // an already-invalidated stream is harmless.
+        let _ = self.client.stop_stream();
     }
 }
 

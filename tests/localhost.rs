@@ -104,6 +104,10 @@ fn packets_cross_a_real_socket_and_come_out_the_same() {
         counters.rx_packets.load(Ordering::Relaxed),
         u64::from(received)
     );
+    // The writer counts packets, not bytes. `rx_bytes` is the receiver
+    // thread's full-datagram count, so this direct-to-buffer test must leave
+    // it at zero; otherwise the two would double-count.
+    assert_eq!(counters.rx_bytes.load(Ordering::Relaxed), 0);
     assert!(
         checked >= u64::from(received) * PACKET as u64 - PACKET as u64 * 5,
         "only {checked} frames were readable"

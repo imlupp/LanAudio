@@ -46,11 +46,15 @@ if ($Capture) {
     # Start-Process joins the arguments with spaces and does not quote them, so
     # a device name with a space in it has to bring its own quotes.
     $device = '"' + $Capture + '"'
-    # The tone goes into the device (and to a port nobody listens on), and a
-    # second sender captures that device's loopback and forwards it.
+    # Play a tone on the capture device with a receiver, then have a sender
+    # capture that device's loopback and forward it. This is the same shape as
+    # a browser playing into the default device on the streaming PC.
     $feed = Start-Process -FilePath $Exe `
-        -ArgumentList @('send', '--device', $device, '--to', '127.0.0.1:47149', '--tone', '440') `
+        -ArgumentList @('receive', '--port', '47149', '--device', $device, '--volume', '0.2') `
         -PassThru -NoNewWindow -RedirectStandardOutput "$log.feed" -RedirectStandardError "$log.feed.err"
+    $tone = Start-Process -FilePath $Exe `
+        -ArgumentList @('send', '--to', '127.0.0.1:47149', '--tone', '440') `
+        -PassThru -NoNewWindow -RedirectStandardOutput "$log.tone" -RedirectStandardError "$log.tone.err"
     Start-Sleep -Seconds 1
     $sender = Start-Process -FilePath $Exe `
         -ArgumentList @('send', '--device', $device, '--to', "127.0.0.1:$Port") `
@@ -76,6 +80,7 @@ $senderResult = Measure-Process $sender 15
 
 Stop-Process -Id $sender.Id -Force
 if ($Capture) {
+    Stop-Process -Id $tone.Id -Force
     Stop-Process -Id $feed.Id -Force
 }
 Stop-Process -Id $receiver.Id -Force

@@ -758,6 +758,29 @@ mod tests {
     }
 
     #[test]
+    fn a_steady_stream_never_reallocates() {
+        let table = Arc::new(SincTable::for_step(1.0002));
+        let mut res = Resampler::with_capacity(table, 1.0002, 4_800);
+        let input: Vec<f32> = (0..2 * 4_800)
+            .map(|i| ((i % 101) as f32 - 50.0) / 100.0)
+            .collect();
+        // A few blocks settle the history and the pending look-ahead.
+        for _ in 0..4 {
+            res.feed(&input, 4_810, &mut |l, r| {
+                std::hint::black_box(l + r);
+            });
+        }
+        let cap = res.buf_l.capacity();
+        for _ in 0..1_000 {
+            res.feed(&input, 4_810, &mut |l, r| {
+                std::hint::black_box(l + r);
+            });
+        }
+        assert_eq!(res.buf_l.capacity(), cap);
+        assert_eq!(res.buf_r.capacity(), cap);
+    }
+
+    #[test]
     fn reset_restarts_cleanly() {
         let table = Arc::new(SincTable::for_step(1.0));
         let frames: Vec<f32> = (0..2_000).map(|i| (i % 13) as f32 / 13.0).collect();

@@ -1,6 +1,6 @@
 [package]
 name = "lanaudio"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Ultra-lightweight LAN audio streaming for Windows (WASAPI loopback -> UDP -> WASAPI shared mode)"
 license = "MIT"
@@ -13,6 +13,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "LanAudio"
 path = "src/main.rs"
+
+[[bench]]
+name = "resample"
+harness = false
 
 [dependencies]
 wasapi = "0.28.0"

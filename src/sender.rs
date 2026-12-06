@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::say;
 use wasapi::{
-    AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle, StreamMode,
-    initialize_mta,
+    AudioCaptureClient, AudioClient, DeviceEnumerator, DeviceEventCallbacks,
+    DeviceEventRegistration, DeviceState, Direction, Handle, StreamMode, initialize_mta,
 };
 use windows::Win32::Foundation::HANDLE;
 
@@ -24,7 +24,7 @@ use crate::network::protocol::{
 };
 use crate::output;
 use crate::stats::{Counters, Reporter, Role};
-use crate::win::{self, MmThread, Stop};
+use crate::win::{self, Event, MmThread, Stop};
 
 /// The port a receiver listens on unless it was told otherwise.
 pub const DEFAULT_PORT: u16 = 47120;
@@ -81,8 +81,10 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
     while !stop.is_stopped() && !worker.is_finished() {
         if options.stats {
             reporter.tick();
+            win::wait_any(&[stop.handle()], LOOK_MS);
+        } else {
+            win::wait_any(&[stop.handle()], 5_000);
         }
-        win::wait_any(&[stop.handle()], LOOK_MS);
     }
     stop.set();
     match worker.join() {
@@ -91,32 +93,83 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
     }
 }
 
-/// Turn what `--to` says into an address, defaulting the port.
+/// Turn what `--to` says into an IPv4 address, defaulting the port.
+///
+/// The socket is IPv4, so an IPv6 result is never silently selected: a name
+/// that resolves only to IPv6 gets a clear error instead of a socket that can
+/// never send. A dual-stack name uses its IPv4 address.
 fn resolve(to: &str) -> Result<SocketAddr, String> {
-    let text = if to.contains(':') {
+    let to = to.trim();
+    if to.is_empty() {
+        return Err("--to is empty".to_owned());
+    }
+    if let Ok(ip) = to.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => Ok(SocketAddr::new(v4.into(), DEFAULT_PORT)),
+            std::net::IpAddr::V6(_) => Err(ipv6_error(to)),
+        };
+    }
+
+    let text = with_default_port(to);
+    let addresses = text
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve --to {to:?}: {error}"))?;
+    let mut saw_ipv6 = false;
+    for address in addresses {
+        match address {
+            SocketAddr::V4(_) => return Ok(address),
+            SocketAddr::V6(_) => saw_ipv6 = true,
+        }
+    }
+    if saw_ipv6 {
+        Err(ipv6_error(to))
+    } else {
+        Err(format!("--to {to:?} names no IPv4 address"))
+    }
+}
+
+/// Add the default port without mistaking the colons of an IPv6 literal for
+/// a port separator.
+fn with_default_port(to: &str) -> String {
+    if let Some(rest) = to.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((_, after)) if after.starts_with(':') => to.to_owned(),
+            Some(_) => format!("{to}:{DEFAULT_PORT}"),
+            None => to.to_owned(),
+        };
+    }
+    if to.matches(':').count() == 1 {
+        to.to_owned()
+    } else if to.contains(':') {
+        // A bare IPv6 literal, or something else with several colons. Let the
+        // resolver produce its own error; if it succeeds it will be IPv6 and
+        // be rejected above.
         to.to_owned()
     } else {
         format!("{to}:{DEFAULT_PORT}")
-    };
-    let mut addresses = text
-        .to_socket_addrs()
-        .map_err(|error| format!("cannot make sense of --to {to:?}: {error}"))?;
-    addresses
-        .next()
-        .ok_or_else(|| format!("--to {to:?} names no address"))
+    }
+}
+
+fn ipv6_error(to: &str) -> String {
+    format!(
+        "--to {to:?} is IPv6; LanAudio V0.2 uses IPv4 only. \
+         Give an IPv4 address or an IPv4-resolving host name"
+    )
 }
 
 /// An open loopback stream on one playback device.
 struct Source {
+    /// The capture interface is released before the client that owns it.
+    capture: AudioCaptureClient,
     /// Kept alive for as long as the stream is: it is the stream's owner.
     _client: AudioClient,
-    capture: AudioCaptureClient,
     event: Handle,
     format: Format,
     converter: Converter,
     /// The device's own bytes, and the same audio in the wire format.
     bytes: Vec<u8>,
     samples: Vec<i16>,
+    id: String,
     name: String,
 }
 
@@ -130,6 +183,9 @@ impl Source {
                 output::Error::NotFound(_) => OpenError::NoSuchDevice(error.to_string()),
                 _ => OpenError::TryAgain(error.to_string()),
             })?;
+        let id = device
+            .get_id()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
         let mut client = device
             .get_iaudioclient()
             .map_err(|error| OpenError::TryAgain(error.to_string()))?;
@@ -176,13 +232,14 @@ impl Source {
             .map_err(|error| OpenError::TryAgain(error.to_string()))?;
 
         Ok(Self {
-            _client: client,
             capture,
+            _client: client,
             event,
             format,
             converter,
             bytes,
             samples,
+            id,
             name,
         })
     }
@@ -190,6 +247,38 @@ impl Source {
     /// The handle that is set once per capture period.
     fn event(&self) -> HANDLE {
         self.event.as_handle()
+    }
+
+    /// Whether this source is still the device the user asked for. A named
+    /// device is checked by id; the default mode follows the default render
+    /// endpoint. The mix format is part of the check: a format change needs a
+    /// new stream even when the endpoint is the same.
+    fn still_current(&self, wanted: Option<&str>) -> bool {
+        let Ok(enumerator) = DeviceEnumerator::new() else {
+            return false;
+        };
+        let device = match wanted {
+            Some(_) => enumerator.get_device(&self.id),
+            None => enumerator.get_default_device(Direction::Render),
+        };
+        let Ok(device) = device else {
+            return false;
+        };
+        if !device
+            .get_state()
+            .is_ok_and(|state| state == DeviceState::Active)
+        {
+            return false;
+        }
+        if wanted.is_none() && !device.get_id().is_ok_and(|id| id == self.id) {
+            return false;
+        }
+        device
+            .get_iaudioclient()
+            .ok()
+            .and_then(|client| client.get_mixformat().ok())
+            .and_then(|mix| Format::from_mix_format(&mix).ok())
+            .is_some_and(|format| format == self.format)
     }
 
     /// Read one packet of the device's audio, if there is one.
@@ -228,6 +317,15 @@ impl Source {
     }
 }
 
+impl Drop for Source {
+    fn drop(&mut self) {
+        // Stop the loopback stream before the interfaces are released. An
+        // unplugged device may already refuse this; the error is irrelevant
+        // when the object is going away.
+        let _ = self._client.stop_stream();
+    }
+}
+
 /// Why a capture device could not be opened.
 enum OpenError {
     /// The name picks out no device: asking again will not help.
@@ -245,8 +343,37 @@ impl std::fmt::Display for OpenError {
     }
 }
 
+/// Ask Windows to wake the capture thread when devices come and go.
+///
+/// The callback does one thing: set an event. All COM work, and every decision
+/// to rebuild a stream, happens on the capture thread. The registration owns
+/// the callback, so dropping it unregisters the notifications.
+fn watch_devices(change: &Arc<Event>) -> Option<DeviceEventRegistration> {
+    let enumerator = DeviceEnumerator::new().ok()?;
+    let mut callbacks = DeviceEventCallbacks::new();
+    let notify = change.clone();
+    callbacks.set_default_device_callback(move |direction, _role, _id| {
+        if matches!(direction, Direction::Render) {
+            notify.set();
+        }
+    });
+    let notify = change.clone();
+    callbacks.set_device_state_callback(move |_id, _state| notify.set());
+    let notify = change.clone();
+    callbacks.set_device_removed_callback(move |_id| notify.set());
+    enumerator.register_notification_callback(callbacks).ok()
+}
+
 /// Open a capture device, waiting for one to appear if need be.
-fn open_source(wanted: Option<&str>, stop: &Stop) -> Result<Option<Source>, String> {
+///
+/// `had_device` separates a typo at startup from a device that has been in use
+/// and is temporarily gone. The first is reported; the second is waited for.
+fn open_source(
+    wanted: Option<&str>,
+    stop: &Stop,
+    change: &Event,
+    had_device: bool,
+) -> Result<Option<Source>, String> {
     let mut tries = 0u32;
     loop {
         if stop.is_stopped() {
@@ -254,15 +381,17 @@ fn open_source(wanted: Option<&str>, stop: &Stop) -> Result<Option<Source>, Stri
         }
         match Source::open(wanted) {
             Ok(source) => return Ok(Some(source)),
-            Err(OpenError::NoSuchDevice(why)) => return Err(why),
-            Err(error @ OpenError::TryAgain(_)) => {
+            Err(OpenError::NoSuchDevice(why)) if !had_device => return Err(why),
+            Err(error) => {
                 // Once every ten seconds is enough to be told, and often
-                // enough to notice when it starts working.
+                // enough to notice when it starts working. A device event
+                // wakes the wait at once, so recovery does not wait ten
+                // seconds.
                 if tries.is_multiple_of(10) {
                     say!("cannot capture from a device: {error}; still trying");
                 }
                 tries = tries.wrapping_add(1);
-                win::wait_any(&[stop.handle()], LOOK_MS);
+                win::wait_any(&[stop.handle(), change.handle()], LOOK_MS);
             }
         }
     }
@@ -280,26 +409,47 @@ fn capture(
         .ok()
         .map_err(|error| format!("cannot start COM on the capture thread: {error}"))?;
     let _mmcss = MmThread::audio();
+    let change = Arc::new(Event::new().map_err(|error| error.to_string())?);
+    // Declared after `change`, so it is dropped first: unregistering the
+    // callbacks before the event they point at goes away.
+    let _devices = watch_devices(&change);
     let mut sender = Sender::new(socket, to, counters);
+    let mut had_device = false;
 
     'device: loop {
-        let Some(mut source) = open_source(wanted, stop)? else {
+        let Some(mut source) = open_source(wanted, stop, &change, had_device)? else {
             return Ok(());
         };
+        had_device = true;
         say!("{}", source.describe());
         // A new device is a new stream: the receiver has never seen this one.
         sender.restart();
         let mut silent = 0u64;
         let mut muted = false;
         let mut last = Instant::now();
+        let mut looked = Instant::now();
 
         loop {
             if stop.is_stopped() {
                 return Ok(());
             }
-            let reason = win::wait_any(&[source.event(), stop.handle()], LOOK_MS);
+            let reason = win::wait_any(&[source.event(), stop.handle(), change.handle()], LOOK_MS);
+            if reason.is_some() {
+                counters.capture_wakeups.fetch_add(1, Ordering::Relaxed);
+            }
             if reason == Some(1) {
                 return Ok(());
+            }
+            if reason == Some(2) {
+                // A notification only says "something changed". Most are for
+                // another endpoint; only rebuild when this stream's device is
+                // no longer the right one, or its format has changed.
+                if !source.still_current(wanted) {
+                    counters.capture_reopens.fetch_add(1, Ordering::Relaxed);
+                    say!("the playback device changed; opening it again");
+                    continue 'device;
+                }
+                continue;
             }
             if reason.is_none() {
                 // Nothing at all is playing: loopback then sends nothing, so
@@ -307,6 +457,17 @@ fn capture(
                 if !muted && last.elapsed() >= MUTE_AFTER {
                     muted = true;
                     say!("nothing is playing; not sending");
+                }
+                // A backstop for a notification that never arrived. Five
+                // seconds of COM work is cheap; a rebuild on a real change is
+                // not delayed by more than that.
+                if looked.elapsed() >= Duration::from_secs(5) {
+                    looked = Instant::now();
+                    if !source.still_current(wanted) {
+                        counters.capture_reopens.fetch_add(1, Ordering::Relaxed);
+                        say!("the playback device changed; opening it again");
+                        continue 'device;
+                    }
                 }
                 continue;
             }
@@ -414,6 +575,9 @@ struct Sender<'a> {
     filled: usize,
     datagram: [u8; MAX_DATAGRAM_LEN],
     payload: [u8; MAX_PAYLOAD_LEN],
+    /// When the last send error was reported, so a broken route does not fill
+    /// the console once per packet.
+    last_error_log: Option<Instant>,
 }
 
 impl<'a> Sender<'a> {
@@ -429,6 +593,7 @@ impl<'a> Sender<'a> {
             filled: 0,
             datagram: [0; MAX_DATAGRAM_LEN],
             payload: [0; MAX_PAYLOAD_LEN],
+            last_error_log: None,
         }
     }
 
@@ -476,12 +641,25 @@ impl<'a> Sender<'a> {
                 self.counters
                     .tx_bytes
                     .fetch_add(len as u64, Ordering::Relaxed);
+                self.last_error_log = None;
             }
             // The socket would not take it, so the packet is late: the
             // receiver puts silence where it was. Its place in the timeline is
             // still used up, so that the stream never falls behind the clock.
-            Err(_) => {
-                self.counters.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    self.counters.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                    let now = Instant::now();
+                    let due = self
+                        .last_error_log
+                        .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10));
+                    if due {
+                        self.last_error_log = Some(now);
+                        say!("cannot send to {}: {error}; still trying", self.to);
+                    }
+                }
             }
         }
         self.seq = self.seq.wrapping_add(1);
@@ -498,4 +676,43 @@ fn new_stream_id() -> u32 {
         .unwrap_or(0);
     let id = nanos.wrapping_mul(2_654_435_761) ^ std::process::id().wrapping_mul(0x9e37_79b9);
     if id == 0 { 1 } else { id }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_targets_take_the_default_port() {
+        let address = resolve("192.168.1.20").expect("an IPv4 address");
+        assert_eq!(address, "192.168.1.20:47120".parse().unwrap());
+        let address = resolve("192.168.1.20:5000").expect("an IPv4 address and port");
+        assert_eq!(address, "192.168.1.20:5000".parse().unwrap());
+        let address = resolve("localhost").expect("localhost");
+        assert!(address.is_ipv4(), "{address}");
+        assert_eq!(address.port(), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn ipv6_is_rejected_in_words() {
+        for target in ["::1", "[::1]", "[::1]:5000"] {
+            let why = resolve(target).expect_err(target);
+            assert!(why.contains("IPv6"), "{target}: {why}");
+        }
+        assert!(resolve("").is_err());
+    }
+
+    #[test]
+    fn a_bad_name_says_which_name_failed() {
+        let why = resolve("not a host name").expect_err("a bad name");
+        assert!(why.contains("not a host name"), "{why}");
+    }
+
+    #[test]
+    fn a_bracket_keeps_its_port() {
+        assert_eq!(with_default_port("[::1]"), "[::1]:47120");
+        assert_eq!(with_default_port("[::1]:5000"), "[::1]:5000");
+        assert_eq!(with_default_port("host"), "host:47120");
+        assert_eq!(with_default_port("host:5000"), "host:5000");
+    }
 }

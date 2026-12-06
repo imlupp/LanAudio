@@ -19,6 +19,7 @@ use wasapi::{
     initialize_mta,
 };
 
+use crate::audio::format::Format;
 use crate::buffer::jitter;
 use crate::buffer::playback::{MAX_BLOCK, Playback};
 use crate::network::protocol::{self, MAX_DATAGRAM_LEN};
@@ -117,8 +118,12 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
     while !stop.is_stopped() && !render.is_finished() && !udp.is_finished() {
         if options.stats {
             reporter.tick();
+            win::wait_any(&[stop.handle()], LOOK_MS);
+        } else {
+            // A worker that fails sets the stop event, so the main thread does
+            // not need to poll for one. Five seconds is only a backstop.
+            win::wait_any(&[stop.handle()], 5_000);
         }
-        win::wait_any(&[stop.handle()], LOOK_MS);
     }
     stop.set();
     let _ = udp.join();
@@ -162,6 +167,8 @@ impl Failure {
 
 /// Everything the render thread owns. All of it is made on that thread.
 struct Render {
+    /// Declared first so that it is dropped before the events it points at.
+    _devices: Option<DeviceEventRegistration>,
     options: Options,
     sink: Sink,
     player: Playback,
@@ -170,8 +177,9 @@ struct Render {
     wake: Arc<Event>,
     change: Arc<Event>,
     stop: Arc<Stop>,
-    /// Declared first so that it is dropped before the events it points at.
-    _devices: Option<DeviceEventRegistration>,
+    /// Whether a device has ever opened. A named device that was never found
+    /// is a typo; one that disappears later is waited for.
+    opened_once: bool,
     /// Stereo frames from the player, and the bytes the device is handed.
     out: Vec<f32>,
     bytes: Vec<u8>,
@@ -195,7 +203,7 @@ fn render_thread(
     // Windows should schedule this thread as an audio thread, not as a game.
     let _mmcss = MmThread::audio();
 
-    let sink = match open_sink(options.device.as_deref(), &stop, &change) {
+    let sink = match open_sink(options.device.as_deref(), &stop, &change, false) {
         Ok(Some(sink)) => sink,
         Ok(None) => return Ok(()),
         Err(why) => {
@@ -214,6 +222,7 @@ fn render_thread(
     let out = vec![0.0f32; 2 * MAX_BLOCK];
     let bytes = vec![0u8; MAX_BLOCK * sink.channels * sink.kind.bytes()];
     let mut render = Render {
+        _devices: devices,
         options,
         sink,
         player,
@@ -222,7 +231,7 @@ fn render_thread(
         wake,
         change,
         stop: stop.clone(),
-        _devices: devices,
+        opened_once: true,
         out,
         bytes,
     };
@@ -250,16 +259,26 @@ fn watch_devices(change: &Arc<Event>) -> Option<DeviceEventRegistration> {
 
 /// Open the playback device, waiting for one to be free if need be.
 ///
-/// A name that picks out no device is the user's mistake and is reported at
-/// once; anything else (a device that went away, a driver still starting) is
-/// worth another try, so the receiver waits instead of exiting.
-fn open_sink(wanted: Option<&str>, stop: &Stop, change: &Event) -> Result<Option<Sink>, String> {
+/// A name that picks out no device at startup is the user's mistake and is
+/// reported at once. Once a device has opened, its disappearance is treated as
+/// temporary: the receiver waits, with a throttled message, until it comes
+/// back or another one becomes the default.
+fn open_sink(
+    wanted: Option<&str>,
+    stop: &Stop,
+    change: &Event,
+    had_device: bool,
+) -> Result<Option<Sink>, String> {
+    let mut tries = 0u32;
     loop {
         match Sink::open(wanted) {
             Ok(sink) => return Ok(Some(sink)),
-            Err(error @ output::Error::NotFound(_)) => return Err(error.to_string()),
+            Err(error @ output::Error::NotFound(_)) if !had_device => return Err(error.to_string()),
             Err(error) => {
-                say!("cannot open a playback device: {error}; trying again");
+                if tries.is_multiple_of(10) {
+                    say!("cannot open a playback device: {error}; still trying");
+                }
+                tries = tries.wrapping_add(1);
                 if stop.is_stopped() {
                     return Ok(None);
                 }
@@ -294,6 +313,9 @@ impl Render {
                     &[self.wake.handle(), self.stop.handle(), self.change.handle()],
                     LOOK_MS,
                 );
+                if reason.is_some() {
+                    self.counters.render_wakeups.fetch_add(1, Ordering::Relaxed);
+                }
                 if reason == Some(1) {
                     return Ok(());
                 }
@@ -306,8 +328,10 @@ impl Render {
             }
 
             // Start with one period of audio already in the device, so that
-            // the first thing heard is the stream and not a hole.
-            if let Err(error) = self.fill() {
+            // the first thing heard is the stream and not a hole. The whole
+            // buffer is not pre-rolled: that would add its full length to the
+            // latency for no protection.
+            if let Err(error) = self.prefill() {
                 if error.device_gone() {
                     if !self.reopen()? {
                         return Ok(());
@@ -333,6 +357,9 @@ impl Render {
                     &[self.sink.event(), self.stop.handle(), self.change.handle()],
                     LOOK_MS,
                 );
+                if reason.is_some() {
+                    self.counters.render_wakeups.fetch_add(1, Ordering::Relaxed);
+                }
                 if reason == Some(1) {
                     let _ = self.sink.stop();
                     return Ok(());
@@ -370,12 +397,29 @@ impl Render {
         }
     }
 
-    /// Give the device what it can take, one period at a time.
+    /// Fill one device period before starting. WASAPI's event-driven shared
+    /// mode signals when a period of space is available; starting with a
+    /// period of data in the buffer means the first event does not find an
+    /// empty device. More than one period here would only add latency.
+    fn prefill(&mut self) -> Result<(), output::Error> {
+        self.fill_up_to(Some(self.sink.period))
+    }
+
+    /// Give the device all the space it says it has.
     ///
-    /// The device asks for a period at a time; a period is at most a few
-    /// milliseconds, so this is one pass of the player and one write.
+    /// The event is a hint that at least one period is free, not a limit on
+    /// how much may be written. If the thread was delayed, `GetCurrentPadding`
+    /// can show several periods of space; writing only one would leave the
+    /// device short and make the next wake-up late. Writing the real free
+    /// space, in bounded blocks, catches up in one pass. The device buffer
+    /// itself is the upper bound, so no latency is invented here.
     fn fill(&mut self) -> Result<(), output::Error> {
-        let mut left = self.sink.free()?.min(self.sink.period) as usize;
+        self.fill_up_to(None)
+    }
+
+    fn fill_up_to(&mut self, limit: Option<u32>) -> Result<(), output::Error> {
+        let free = self.sink.free()?;
+        let mut left = limit.map_or(free, |limit| free.min(limit)) as usize;
         while left > 0 {
             let frames = left.min(MAX_BLOCK);
             self.player
@@ -424,7 +468,18 @@ impl Render {
         {
             return false;
         }
-        named || device.get_id().is_ok_and(|id| id == self.sink.id)
+        let same_device = named || device.get_id().is_ok_and(|id| id == self.sink.id);
+        if !same_device {
+            return false;
+        }
+        // A format change on the same endpoint also needs a new stream: the
+        // one open now was initialized for the old mix format.
+        device
+            .get_iaudioclient()
+            .ok()
+            .and_then(|client| client.get_mixformat().ok())
+            .and_then(|mix| Format::from_mix_format(&mix).ok())
+            == self.sink.mix
     }
 
     /// Open a playback device again, waiting for one to appear if need be.
@@ -433,12 +488,25 @@ impl Render {
     fn reopen(&mut self) -> Result<bool, String> {
         self.counters.device_reopens.fetch_add(1, Ordering::Relaxed);
         let _ = self.sink.stop();
-        let Some(sink) = open_sink(self.options.device.as_deref(), &self.stop, &self.change)?
+        let _ = self.sink.reset();
+        // No sound from the old stream may survive the switch.
+        self.player.suspend();
+        let Some(sink) = open_sink(
+            self.options.device.as_deref(),
+            &self.stop,
+            &self.change,
+            self.opened_once,
+        )?
         else {
             return Ok(false);
         };
-        // The old device's rate says nothing about this one.
+        self.opened_once = true;
+        // The old device's rate and channel layout say nothing about this one.
         self.player.set_rate(sink.rate);
+        let room = MAX_BLOCK * sink.channels * sink.kind.bytes();
+        if self.bytes.len() < room {
+            self.bytes.resize(room, 0);
+        }
         say!("{}", sink.describe());
         self.sink = sink;
         Ok(true)
@@ -470,13 +538,18 @@ fn udp_thread(
     while !stop.is_stopped() {
         // One wait for whatever has arrived, then take all of it: a wait per
         // packet would be a wake-up per packet.
-        match watch.wait(LOOK_MS) {
+        let woken = watch.wait(LOOK_MS);
+        if woken.is_some() {
+            counters.udp_wakeups.fetch_add(1, Ordering::Relaxed);
+        }
+        match woken {
             Some((true, _)) => {}
             _ => continue,
         }
         // Take everything the socket has; the next recv is what says it is
         // empty again.
         while let Ok((len, from_addr)) = socket.recv_from(&mut datagram) {
+            counters.rx_datagrams.fetch_add(1, Ordering::Relaxed);
             if let Some(wanted) = from
                 && from_addr.ip() != wanted
             {
@@ -487,9 +560,11 @@ fn udp_thread(
                 counters.rx_invalid.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            // The writer counts the packets it takes, so this one does not.
-            writer.push(&header, payload);
+            // One definition of received bytes: the whole LanAudio datagram,
+            // header included, counted once here and nowhere else. The writer
+            // counts the packet and decides whether the stream may have it.
             counters.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            writer.push_from(&header, payload, from_addr);
             // The player may have let the device go: this is what brings it
             // back. Checking before and after the push closes the window
             // where the player goes idle between the two.

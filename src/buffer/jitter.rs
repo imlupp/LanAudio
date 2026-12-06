@@ -21,8 +21,10 @@
 //! Everything is atomics and preallocated: no lock, no allocation after
 //! construction, no unsafe.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::network::protocol::{self, PacketHeader, SeqEvent, SeqTracker};
 use crate::stats::Counters;
@@ -33,6 +35,47 @@ pub const MAX_BLOCK: u64 = protocol::MAX_PAYLOAD_FRAMES as u64;
 /// that much spare beyond the ring, so the reader never has a slot pulled out
 /// from under it while it reads.
 pub const PEEK: u64 = 2048;
+
+/// A new stream from the same socket is accepted only after this much silence
+/// from the current stream. Three packets are also required, so one very late
+/// packet from a previous session cannot reset playback by itself.
+const SAME_SOURCE_QUIET: Duration = Duration::from_millis(30);
+/// A stream from another address must wait longer, so that two senders on the
+/// same port cannot alternate control of the receiver every few packets.
+const OTHER_SOURCE_QUIET: Duration = Duration::from_millis(750);
+/// Packets a takeover candidate must contribute before it is believed. At five
+/// milliseconds per packet this costs ten milliseconds, less than a prebuffer.
+const TAKEOVER_PACKETS: u8 = 3;
+/// After a sender from another address takes over, ignore other addresses for
+/// this long unless the new stream itself has gone quiet. This is the anti-
+/// flapping hold-down for two senders aimed at the same receiver.
+const TAKEOVER_HOLD: Duration = Duration::from_millis(1_500);
+/// A same-address restart begins at sequence zero and frame zero. Allowing a
+/// few dozen packets covers a lossy start without mistaking a delayed packet
+/// from the middle of the old stream for a restart.
+const RESTART_SEQ_LIMIT: u32 = 64;
+const RESTART_POS_LIMIT: u64 = RESTART_SEQ_LIMIT as u64 * MAX_BLOCK;
+/// A candidate that has not been seen for this long is forgotten.
+const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Old stream ids kept so that a delayed packet cannot take control back. The
+/// array is fixed: this is the only per-sender history, and it never grows.
+const RETIRED_STREAMS: usize = 8;
+
+/// A stream id that has been replaced. Old packets carrying it are ignored.
+#[derive(Clone, Copy)]
+struct Retired {
+    stream_id: u32,
+    source: Option<SocketAddr>,
+}
+
+/// A stream that is trying to take over from the current one.
+#[derive(Clone, Copy)]
+struct Candidate {
+    stream_id: u32,
+    source: SocketAddr,
+    packets: u8,
+    last_seen: Instant,
+}
 
 struct Shared {
     /// Interleaved stereo frames, the left sample in the low half.
@@ -86,6 +129,13 @@ pub fn new(ring_frames: u64, counters: Arc<Counters>) -> (Writer, Reader) {
             shared: shared.clone(),
             counters,
             stream_id: 0,
+            started: false,
+            source: None,
+            last_seen: Instant::now(),
+            candidate: None,
+            retired: [None; RETIRED_STREAMS],
+            retired_next: 0,
+            last_takeover: None,
             seq: SeqTracker::new(),
             frontier: 0,
             ready: 0,
@@ -107,6 +157,20 @@ pub struct Writer {
     shared: Arc<Shared>,
     counters: Arc<Counters>,
     stream_id: u32,
+    /// Whether a timeline has been opened. Kept apart from `stream_id` so that
+    /// a perfectly valid stream id of zero is not mistaken for "no stream".
+    started: bool,
+    /// Where the current stream's packets come from, when the caller knows.
+    source: Option<SocketAddr>,
+    /// When a packet of the current stream was last accepted.
+    last_seen: Instant,
+    /// The one stream that may take over, if any.
+    candidate: Option<Candidate>,
+    /// Recently replaced streams, in a fixed ring.
+    retired: [Option<Retired>; RETIRED_STREAMS],
+    retired_next: usize,
+    /// When a sender from another address last took over.
+    last_takeover: Option<Instant>,
     seq: SeqTracker,
     /// The writer's copy of the frontier.
     frontier: u64,
@@ -122,8 +186,175 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Put a verified packet in the ring. Packets may come in any order.
+    /// Put a verified packet in the ring, without a source address.
+    ///
+    /// This is the direct path used by the buffer tests and by callers that
+    /// have already decided which stream owns the timeline. The receiver uses
+    /// [`Self::push_from`] so that the takeover policy has an address to work
+    /// with.
     pub fn push(&mut self, hdr: &PacketHeader, payload: &[u8]) {
+        self.push_at(hdr, payload, None, Instant::now());
+    }
+
+    /// Put a verified packet from `source` in the ring, applying the stream
+    /// takeover policy.
+    pub fn push_from(&mut self, hdr: &PacketHeader, payload: &[u8], source: SocketAddr) {
+        self.push_at(hdr, payload, Some(source), Instant::now());
+    }
+
+    /// [`Self::push_from`] with an explicit clock, so that the policy can be
+    /// tested without sleeping.
+    pub fn push_from_at(
+        &mut self,
+        hdr: &PacketHeader,
+        payload: &[u8],
+        source: SocketAddr,
+        now: Instant,
+    ) {
+        self.push_at(hdr, payload, Some(source), now);
+    }
+
+    fn push_at(
+        &mut self,
+        hdr: &PacketHeader,
+        payload: &[u8],
+        source: Option<SocketAddr>,
+        now: Instant,
+    ) {
+        self.counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+
+        let accepted = match (self.started, source) {
+            (false, _) => {
+                self.begin(hdr.stream_id, hdr.frame_pos, source, now);
+                true
+            }
+            (true, None) => {
+                // The direct path has no address to arbitrate with. A new id
+                // is taken as a deliberate restart, as before.
+                if hdr.stream_id == self.stream_id {
+                    true
+                } else {
+                    self.retire_current();
+                    self.begin(hdr.stream_id, hdr.frame_pos, None, now);
+                    true
+                }
+            }
+            (true, Some(source)) => {
+                if hdr.stream_id == self.stream_id && self.source == Some(source) {
+                    true
+                } else {
+                    self.consider(hdr, source, now)
+                }
+            }
+        };
+        if !accepted {
+            return;
+        }
+        self.last_seen = now;
+        self.accept(hdr, payload);
+    }
+
+    /// Decide whether a packet with another stream id, or from another source,
+    /// may take over. A candidate must contribute several packets and the
+    /// current stream must have gone quiet first.
+    fn consider(&mut self, hdr: &PacketHeader, source: SocketAddr, now: Instant) -> bool {
+        let c = &self.counters;
+        if self.is_retired(hdr.stream_id, source) {
+            c.rx_old_stream.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let same_source = self.source == Some(source);
+        // A same-address restart starts at sequence zero and frame zero. If a
+        // candidate is already being followed, later packets of it may have
+        // any sequence number: the first few may simply have been lost.
+        let known_candidate = self.candidate.is_some_and(|candidate| {
+            candidate.stream_id == hdr.stream_id
+                && candidate.source == source
+                && now.saturating_duration_since(candidate.last_seen) <= CANDIDATE_TIMEOUT
+        });
+        if same_source
+            && !known_candidate
+            && (hdr.seq > RESTART_SEQ_LIMIT || hdr.frame_pos > RESTART_POS_LIMIT)
+        {
+            // Too far into a stream to be a fresh start from this socket, so
+            // it is a delayed packet from a session already replaced.
+            c.rx_old_stream.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !same_source
+            && self
+                .last_takeover
+                .is_some_and(|at| now.saturating_duration_since(at) < TAKEOVER_HOLD)
+        {
+            // Two senders on one port: after one has taken over, do not let
+            // the other take it straight back. The hold only applies to a
+            // different address; a sender restarting its own stream is free.
+            c.rx_ignored_source.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        let candidate = match self.candidate {
+            Some(mut candidate)
+                if candidate.stream_id == hdr.stream_id
+                    && candidate.source == source
+                    && now.saturating_duration_since(candidate.last_seen) <= CANDIDATE_TIMEOUT =>
+            {
+                candidate.packets = candidate.packets.saturating_add(1);
+                candidate.last_seen = now;
+                candidate
+            }
+            _ => Candidate {
+                stream_id: hdr.stream_id,
+                source,
+                packets: 1,
+                last_seen: now,
+            },
+        };
+        self.candidate = Some(candidate);
+        let quiet = if same_source {
+            SAME_SOURCE_QUIET
+        } else {
+            OTHER_SOURCE_QUIET
+        };
+        if candidate.packets < TAKEOVER_PACKETS
+            || now.saturating_duration_since(self.last_seen) < quiet
+        {
+            c.rx_ignored_source.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        self.retire_current();
+        if !same_source {
+            self.last_takeover = Some(now);
+        }
+        self.begin(hdr.stream_id, hdr.frame_pos, Some(source), now);
+        true
+    }
+
+    fn is_retired(&self, stream_id: u32, source: SocketAddr) -> bool {
+        self.retired
+            .iter()
+            .flatten()
+            .any(|old| old.stream_id == stream_id && old.source == Some(source))
+    }
+
+    /// Remember the stream that is being replaced. The ring is fixed size: an
+    /// ancient packet may eventually fall out of it, but the restart-shape
+    /// check in [`Self::consider`] still stops the common case.
+    fn retire_current(&mut self) {
+        if !self.started {
+            return;
+        }
+        self.retired[self.retired_next] = Some(Retired {
+            stream_id: self.stream_id,
+            source: self.source,
+        });
+        self.retired_next = (self.retired_next + 1) % RETIRED_STREAMS;
+    }
+
+    /// Put a packet that has been accepted for the current timeline into the
+    /// ring, and update the sequence and loss counters.
+    fn accept(&mut self, hdr: &PacketHeader, payload: &[u8]) {
         let frames = (hdr.frames as u64)
             .min(MAX_BLOCK)
             .min((payload.len() / 4) as u64);
@@ -131,17 +362,8 @@ impl Writer {
         let end = p.saturating_add(frames);
         let len = self.shared.len;
 
-        // Another stream means the sender started over. Stream ids are random
-        // per sender start, so that is all it takes; a packet that is merely
-        // very late or very far ahead stays on the same timeline.
-        if hdr.stream_id != self.stream_id {
-            self.begin(hdr.stream_id, p);
-        }
-
         let c = &self.counters;
-        c.rx_packets.fetch_add(1, Ordering::Relaxed);
-        c.rx_bytes
-            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        c.rx_accepted.fetch_add(1, Ordering::Relaxed);
         match self.seq.observe(hdr.seq) {
             SeqEvent::Duplicate | SeqEvent::TooOld => {
                 c.rx_duplicates.fetch_add(1, Ordering::Relaxed);
@@ -200,12 +422,16 @@ impl Writer {
     }
 
     /// Start a new timeline at `base`. Everything in the ring is void.
-    fn begin(&mut self, stream_id: u32, base: u64) {
+    fn begin(&mut self, stream_id: u32, base: u64, source: Option<SocketAddr>, now: Instant) {
         for word in &self.shared.valid {
             word.store(0, Ordering::Relaxed);
         }
         self.seq.reset();
         self.stream_id = stream_id;
+        self.started = true;
+        self.source = source;
+        self.last_seen = now;
+        self.candidate = None;
         self.frontier = base;
         self.ready = base;
         self.stored = 0;
@@ -833,5 +1059,245 @@ mod tests {
         // Every frame sent was either checked, read as a hole, or jumped over.
         assert_eq!(checked + holes + skipped, total);
         assert!(checked > total / 2, "{checked} of {total}");
+    }
+
+    fn source(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn push_at(
+        w: &mut Writer,
+        stream_id: u32,
+        seq: u32,
+        pos: u64,
+        source: SocketAddr,
+        at: Instant,
+    ) {
+        let (hdr, payload) = packet(stream_id, seq, pos, 240);
+        w.push_from_at(&hdr, &payload, source, at);
+    }
+
+    #[test]
+    fn an_old_stream_cannot_take_back_after_a_new_one() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, mut r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_001);
+        push_at(&mut w, 1, 0, 0, a, at);
+        push_at(&mut w, 1, 1, 240, a, at + Duration::from_millis(5));
+        let first = r.headline().epoch;
+        r.seek(first, 0);
+
+        // The new stream needs three packets and a quiet current stream.
+        for (i, ms) in [(0u32, 10u64), (1, 15), (2, 20)] {
+            push_at(
+                &mut w,
+                2,
+                i,
+                i as u64 * 240,
+                a,
+                at + Duration::from_millis(ms),
+            );
+        }
+        assert_eq!(r.headline().epoch, first, "switched too early");
+        push_at(&mut w, 2, 3, 720, a, at + Duration::from_millis(40));
+        let second = r.headline().epoch;
+        assert_ne!(second, first);
+
+        // A packet from the replaced stream, delayed on the wire, must not
+        // reset the timeline a third time.
+        push_at(&mut w, 1, 2, 480, a, at + Duration::from_millis(45));
+        assert_eq!(r.headline().epoch, second);
+        assert_eq!(counters.rx_old_stream.load(Ordering::Relaxed), 1);
+
+        push_at(&mut w, 2, 4, 960, a, at + Duration::from_millis(50));
+        assert_eq!(r.headline().epoch, second);
+        assert_eq!(r.headline().frontier, 1_200);
+        r.seek(second, 720);
+        let mut buf = vec![0.0; 2 * 480];
+        assert_eq!(r.read(480, &mut buf), 480);
+        for k in 0..480 {
+            assert_eq!(value(buf[2 * k], buf[2 * k + 1]), code(720 + k as u64));
+        }
+    }
+
+    #[test]
+    fn reordering_and_duplicates_inside_a_stream_do_not_switch() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_002);
+        push_at(&mut w, 7, 0, 0, a, at);
+        let epoch = r.headline().epoch;
+        push_at(&mut w, 7, 2, 480, a, at + Duration::from_millis(10));
+        push_at(&mut w, 7, 1, 240, a, at + Duration::from_millis(15));
+        push_at(&mut w, 7, 1, 240, a, at + Duration::from_millis(20));
+        push_at(&mut w, 7, 0, 0, a, at + Duration::from_millis(25));
+        assert_eq!(r.headline().epoch, epoch);
+        assert_eq!(counters.rx_reordered.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.rx_duplicates.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_new_stream_survives_losing_its_first_packets() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, mut r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_003);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+
+        // The sender restarted, but the first three packets were lost. The
+        // first one seen is sequence 3.
+        for (seq, ms) in [(3u32, 40u64), (4, 45), (5, 50)] {
+            push_at(
+                &mut w,
+                2,
+                seq,
+                seq as u64 * 240,
+                a,
+                at + Duration::from_millis(ms),
+            );
+        }
+        let second = r.headline().epoch;
+        assert_ne!(second, first);
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 2);
+        assert_eq!(r.headline().frontier, 6 * 240);
+        r.seek(second, 5 * 240);
+        let mut buf = vec![0.0; 2 * 240];
+        assert_eq!(r.read(240, &mut buf), 240);
+        for k in 0..240 {
+            assert_eq!(value(buf[2 * k], buf[2 * k + 1]), code(5 * 240 + k as u64));
+        }
+    }
+
+    #[test]
+    fn a_restart_from_another_port_waits_for_the_old_source_to_go_quiet() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_004);
+        let b = source(40_005);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+
+        // The sender process restarted and bound another ephemeral port.
+        for i in 0..151u32 {
+            push_at(
+                &mut w,
+                2,
+                i,
+                i as u64 * 240,
+                b,
+                at + Duration::from_millis(100 + i as u64 * 5),
+            );
+        }
+        let second = r.headline().epoch;
+        assert_ne!(second, first);
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 2);
+
+        // A packet still in flight from the old socket is retired too.
+        push_at(&mut w, 1, 1, 240, a, at + Duration::from_millis(860));
+        assert_eq!(r.headline().epoch, second);
+        assert_eq!(counters.rx_old_stream.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn two_senders_cannot_alternate_control() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_006);
+        let b = source(40_007);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+
+        // Both send continuously for 200 ms. A owns playback; B is only a
+        // candidate and may not reset the timeline.
+        for i in 1..=40u32 {
+            let ms = i as u64 * 5;
+            push_at(
+                &mut w,
+                1,
+                i,
+                i as u64 * 240,
+                a,
+                at + Duration::from_millis(ms),
+            );
+            push_at(
+                &mut w,
+                2,
+                i - 1,
+                (i - 1) as u64 * 240,
+                b,
+                at + Duration::from_millis(ms + 1),
+            );
+        }
+        assert_eq!(r.headline().epoch, first, "the other sender took over");
+        assert!(counters.rx_ignored_source.load(Ordering::Relaxed) > 30);
+
+        // A stops. B is still there, and after the other-source quiet period
+        // it takes over once, not repeatedly.
+        for (seq, ms) in [(40u32, 960u64), (41, 965), (42, 970)] {
+            push_at(
+                &mut w,
+                2,
+                seq,
+                seq as u64 * 240,
+                b,
+                at + Duration::from_millis(ms),
+            );
+        }
+        let second = r.headline().epoch;
+        assert_ne!(second, first);
+        push_at(&mut w, 1, 41, 41 * 240, a, at + Duration::from_millis(975));
+        assert_eq!(r.headline().epoch, second);
+        assert_eq!(counters.rx_old_stream.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_stream_that_was_silent_for_thirty_seconds_comes_back() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_008);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        for (seq, ms) in [(0u32, 0u64), (1, 5), (2, 10)] {
+            push_at(
+                &mut w,
+                2,
+                seq,
+                seq as u64 * 240,
+                a,
+                at + Duration::from_secs(30) + Duration::from_millis(ms),
+            );
+        }
+        assert_ne!(r.headline().epoch, first);
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_sequence_number_wrap_does_not_switch_the_stream() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_009);
+        let first_seq = u32::MAX - 1;
+        for (i, seq) in [first_seq, u32::MAX, 0, 1].into_iter().enumerate() {
+            push_at(
+                &mut w,
+                9,
+                seq,
+                i as u64 * 240,
+                a,
+                at + Duration::from_millis(i as u64 * 5),
+            );
+        }
+        assert_eq!(r.headline().epoch, 1);
+        assert_eq!(counters.rx_duplicates.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 1);
+        assert_eq!(r.headline().frontier, 4 * 240);
     }
 }

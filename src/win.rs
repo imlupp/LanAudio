@@ -217,13 +217,26 @@ fn ticks(t: FILETIME) -> u64 {
 
 /// The process's working set now and the largest it has been, in bytes.
 pub fn working_set() -> io::Result<(usize, usize)> {
+    let (working, peak, _private) = memory_usage()?;
+    Ok((working, peak))
+}
+
+/// Working set, peak working set, and private bytes (the commit charge), in
+/// bytes. Private bytes is what the process has asked the system to back with
+/// physical memory or the page file; it is a better long-run growth signal
+/// than the working set, which the system may trim at any time.
+pub fn memory_usage() -> io::Result<(usize, usize, usize)> {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
     };
     unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }
         .map_err(io::Error::other)?;
-    Ok((counters.WorkingSetSize, counters.PeakWorkingSetSize))
+    Ok((
+        counters.WorkingSetSize,
+        counters.PeakWorkingSetSize,
+        counters.PagefileUsage,
+    ))
 }
 
 /// The socket's readiness event, as `WSAEventSelect` makes it: one wait that

@@ -1,0 +1,14 @@
+   Compiling lanaudio v0.1.0 (D:\AppData\GPTProject\LanAudio)
+    Finished `bench` profile [optimized] target(s) in 6.86s
+     Running benches\resample.rs (target\release\build\lanaudio/ce24f44787f69ec5\out\resample-ce24f44787f69ec5.exe)
+LanAudio V0.2 hot-path microbenchmark
+CPU: build this with --release (cargo bench does that)
+
+case              ns/output  output frames/s   x realtime
+48k  +0.2 ppm           26.5         37794978       787.4x
+48k  -0.2 ppm           26.5         37744306       786.3x
+44.1k -> 48k           26.5         37762438       722.8x
+96k  -> 48k            26.1         38248231      1593.7x
+48k  -> 96k            26.9         37190923       387.4x
+
+output::encode float32 stereo 480 frames: 117.0 ns/block

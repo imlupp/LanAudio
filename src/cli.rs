@@ -39,8 +39,10 @@ usage:
 
 send:
   --to <host>[:port]  where to send it; the port defaults to {port}
+                      IPv4 only; a name that resolves only to IPv6 is rejected
   --device <name>     capture what this playback device plays, by name or id
-                      (the default playback device if not given)
+                      (the default playback device if not given; the default
+                      follows Windows when it changes)
   --tone <hz>         send a test tone instead of the device's audio
 
 receive:
@@ -49,7 +51,7 @@ receive:
                       (the default playback device if not given)
   --volume <gain>     {zero} to {max}, where 1.0 is unchanged (default 1.0)
   --buffer-ms <ms>    audio to keep in hand, {min} to {max_buffer} (default {default_buffer})
-  --from <ip>         only accept packets from this address
+  --from <ip>         only accept packets from this IPv4 address
 
 both:
   --stats             print a line of statistics every second
@@ -177,10 +179,15 @@ fn receive(args: &[String]) -> Result<Command, String> {
             }
             "--from" => {
                 let text = value(args, &mut at, inline, name)?;
-                from = Some(
-                    text.parse::<IpAddr>()
-                        .map_err(|_| format!("--from wants an address, not {text:?}"))?,
-                );
+                let address = text
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("--from wants an address, not {text:?}"))?;
+                if address.is_ipv6() {
+                    return Err(
+                        "--from wants an IPv4 address; LanAudio V0.2 uses IPv4 only".to_owned()
+                    );
+                }
+                from = Some(address);
             }
             "--stats" => stats = flag(inline, name)?,
             other if is_help(other) => return Ok(Command::Help),
@@ -338,6 +345,7 @@ mod tests {
         assert!(parse_args(&["receive", "--port", "0"]).is_err());
         assert!(parse_args(&["receive", "--port", "70000"]).is_err());
         assert!(parse_args(&["receive", "--from", "here"]).is_err());
+        assert!(parse_args(&["receive", "--from", "::1"]).is_err());
         assert!(parse_args(&["send", "--to", "host", "--tone", "0"]).is_err());
         assert!(parse_args(&["receive", "--volume"]).is_err());
         assert!(parse_args(&["receive", "--stats=1"]).is_err());

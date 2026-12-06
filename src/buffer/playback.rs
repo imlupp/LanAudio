@@ -187,16 +187,23 @@ impl Playback {
     /// the buffer holds the sender's frames, and only what is handed to the
     /// device is at the device's rate.
     pub fn set_rate(&mut self, rate: u32) {
-        if rate == 0 || rate as f64 == self.output_rate {
+        if rate == 0 {
             return;
         }
-        self.output_rate = rate as f64;
-        let nominal = SAMPLE_RATE as f64 / self.output_rate;
-        let input = input_for(nominal);
-        self.resampler =
-            Resampler::with_capacity(Arc::new(SincTable::for_step(nominal)), nominal, input);
-        if self.scratch.len() < 2 * input {
-            self.scratch = vec![0.0; 2 * input];
+        if rate as f64 != self.output_rate {
+            self.output_rate = rate as f64;
+            let nominal = SAMPLE_RATE as f64 / self.output_rate;
+            let input = input_for(nominal);
+            self.resampler =
+                Resampler::with_capacity(Arc::new(SincTable::for_step(nominal)), nominal, input);
+            if self.scratch.len() < 2 * input {
+                self.scratch = vec![0.0; 2 * input];
+            }
+        } else {
+            // Even at the same rate, this is a new device stream: whatever the
+            // old resampler held belongs to the old device and must not be
+            // played on the new one.
+            self.resampler.reset();
         }
         // What was measured against the old device says nothing about this one.
         self.drift.realign();
@@ -296,6 +303,9 @@ impl Playback {
                 .fetch_add(holes as u64, Ordering::Relaxed);
         }
         self.finish(out, true);
+        self.counters
+            .played_frames
+            .fetch_add(want as u64, Ordering::Relaxed);
         self.silent = 0;
         true
     }
@@ -826,6 +836,57 @@ mod tests {
     }
 
     #[test]
+    fn a_thirty_minute_pause_comes_back_at_the_target_depth() {
+        let mut rig = Rig::new(60, BLOCK);
+        rig.until_playing();
+        for _ in 0..30 {
+            assert!(rig.step());
+        }
+        rig.link.on = false;
+        // Thirty minutes of virtual receiver time with no packets. The output
+        // fades out, one underrun is counted, and then the player idles.
+        for _ in 0..180_000 {
+            rig.step();
+        }
+        assert!(rig.playback.is_idle());
+        assert_eq!(get(&counters(&rig).underruns), 1);
+        assert_eq!(get(&counters(&rig).epochs), 1);
+
+        rig.link.on = true;
+        rig.until_playing();
+        // The same stream resumes; the old audio was not replayed, and the
+        // prebuffer is the configured target again.
+        assert_eq!(get(&counters(&rig).underruns), 1);
+        assert_eq!(get(&counters(&rig).epochs), 1);
+        let behind = rig.playback.reader.headline().frontier as f64
+            - (next_sample(&rig.playback) - BLOCK as f64);
+        assert!((behind - TARGET as f64).abs() < 2.0, "{behind}");
+        for _ in 0..20 {
+            assert!(rig.step());
+        }
+        assert!(rig.max_step < 0.012, "a click: {}", rig.max_step);
+    }
+
+    #[test]
+    fn a_receiver_that_starts_after_the_sender_catches_up() {
+        let mut rig = Rig::new(60, BLOCK);
+        // One second of packets arrives before the render thread starts. The
+        // ring holds only its bounded window; the rest is dropped, not queued.
+        for _ in 0..100 {
+            rig.link.run(BLOCK as f64);
+        }
+        assert!(get(&counters(&rig).rx_full) > 0);
+        rig.until_playing();
+        assert_eq!(get(&counters(&rig).underruns), 0);
+        assert_eq!(get(&counters(&rig).epochs), 1);
+        assert!(rig.playback.depth() <= TARGET + 2 * PACKET);
+        for _ in 0..50 {
+            assert!(rig.step());
+        }
+        assert!(rig.max_step < 0.012, "a click: {}", rig.max_step);
+    }
+
+    #[test]
     fn it_goes_idle_after_a_second_of_silence() {
         let mut rig = Rig::new(60, BLOCK);
         rig.until_playing();
@@ -1069,5 +1130,61 @@ mod tests {
         let ratio = rig.step_per_output_since();
         assert!((ratio - 1.00025).abs() < 5e-5, "{ratio}");
         assert!(rig.max_step < 0.05, "a click: {}", rig.max_step);
+    }
+
+    /// Two hours of virtual time at one clock offset. Returns the depth range,
+    /// the ratio actually played, and the two failure counters.
+    fn two_hour_run(offset: f64) -> (u64, u64, f64, u64, u64, f32) {
+        let mut rig = Rig::new(60, BLOCK);
+        rig.link.rate = 1.0 + offset;
+        rig.link.spread = 96.0;
+        rig.link.loss = 0.005;
+        rig.until_playing();
+        rig.step_per_output_since();
+        let (mut low, mut high) = (u64::MAX, 0);
+        for minute in 0..120 {
+            // Once a minute the wire holds everything back for 40 ms.
+            rig.link.delay = 96.0 + 40.0 * 48.0;
+            for _ in 0..4 {
+                assert!(rig.step(), "{offset}: ran dry in minute {minute}");
+            }
+            rig.link.delay = 96.0;
+            for _ in 4..6_000 {
+                assert!(rig.step(), "{offset}: ran dry in minute {minute}");
+                let depth = rig.playback.depth();
+                low = low.min(depth);
+                high = high.max(depth);
+            }
+        }
+        (
+            low,
+            high,
+            rig.step_per_output_since(),
+            get(&counters(&rig).underruns),
+            get(&counters(&rig).resyncs),
+            rig.max_step,
+        )
+    }
+
+    /// The long simulation is deliberately ignored in the ordinary test run.
+    /// Run it with
+    /// `cargo test --release --lib two_hours -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "two-hour virtual timeline; run explicitly with --release"]
+    fn two_hours_at_every_clock_offset_stays_stable() {
+        for offset in [0.0, 100e-6, -100e-6, 500e-6, -500e-6] {
+            let (low, high, ratio, underruns, resyncs, max_step) = two_hour_run(offset);
+            let ppm = offset * 1e6;
+            println!(
+                "{ppm:+.0} ppm: depth {low}..{high}, ratio {ratio:.7}, \
+                 underruns {underruns}, resyncs {resyncs}, max step {max_step:.5}"
+            );
+            assert_eq!(underruns, 0, "{offset}: underruns");
+            assert_eq!(resyncs, 0, "{offset}: resyncs");
+            assert!(low > 2_400 - 40 * 48 - 400, "{offset}: {low}");
+            assert!(high < 2_400 + 40 * 48 + 400, "{offset}: {high}");
+            assert!((ratio - (1.0 + offset)).abs() < 5e-5, "{offset}: {ratio}");
+            assert!(max_step < 0.05, "{offset}: a click: {max_step}");
+        }
     }
 }
