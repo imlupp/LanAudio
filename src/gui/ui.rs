@@ -110,7 +110,12 @@ pub fn run() -> Result<(), String> {
 
         let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
         let instance = HINSTANCE(module.0);
-        let icon = LoadIconW(None, IDI_APPLICATION).map_err(|error| error.to_string())?;
+        // Resource id 1 is the icon compiled by build.rs. If the resource is
+        // missing (for example in a test harness), fall back to the Windows
+        // application icon rather than refusing to start.
+        let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .map_err(|error| error.to_string())?;
         let cursor = LoadCursorW(None, IDC_ARROW).map_err(|error| error.to_string())?;
         let brush = CreateSolidBrush(COLORREF(0x00f7f7f7));
         if brush.is_invalid() {

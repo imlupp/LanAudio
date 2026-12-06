@@ -9,6 +9,7 @@
 *.ps1 text eol=crlf
 
 *.png binary
+*.ico binary
 *.jpg binary
 *.jpeg binary
 *.exe binary

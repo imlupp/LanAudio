@@ -31,6 +31,7 @@
 ### 桌面版
 
 - 新增 `LanAudioTray.exe`（`#![windows_subsystem = "windows"]`）与 `LanAudio.exe` 两个入口，共享同一个 `lanaudio` library；托盘不启动 CLI 子进程。
+- 新增 LanAudio 应用图标：`assets/LanAudio.ico` 由 `scripts/make_icon.py` 生成，`build.rs` + `winres` 编译进两个 EXE；窗口标题栏和托盘共用，不再使用 Windows 默认应用图标。
 - 原生 Win32：`CreateWindowExW`、`GetMessageW`/`DispatchMessageW`、`Shell_NotifyIconW`、`TrackPopupMenu`、Edit/ComboBox/Button/Trackbar。
 - 托盘：左键/双击打开设置，右键菜单显示状态、打开设置、启动/停止、静音、退出；关闭窗口隐藏到托盘；`NIM_SETVERSION` 使用 `NOTIFYICON_VERSION_4`；`TaskbarCreated` 重新添加图标；退出 `NIM_DELETE`。
 - 设置窗口：接收/发送模式、监听端口、目标 IP/端口、播放/采集设备、接收缓冲、音量 0–100%、静音、启动/停止、状态。

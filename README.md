@@ -42,6 +42,7 @@ LanAudio 使用 **WASAPI Loopback** 采集、**UDP 单播**传输、**WASAPI 共
 - **流接管**：发送端重启、换设备、静音后恢复产生新流时，旧流的延迟包不会把播放抢回去。
 - **轻量**：Release 单文件约 600–670 KB；托盘接收端窗口隐藏时约 18–20 MB Working Set，实测整机 CPU 约 0.02–0.09%。
 - **便携**：配置只在程序目录生成 `config.ini`，不写注册表、AppData、ProgramData，不需要管理员权限。
+- **原生图标**：窗口标题栏、任务栏和托盘使用同一枚 LanAudio 图标，已编译进 EXE，不依赖外部资源文件。
 
 ---
 
@@ -170,6 +171,7 @@ sender.device=
 - Windows 10/11 x64
 - Rust stable（测试版本 1.100.1）
 - MSVC toolchain（`x86_64-pc-windows-msvc`）
+- Windows SDK（`build.rs` 用 `rc.exe` 编译图标资源）
 
 ```powershell
 cargo build --release --bins
@@ -187,6 +189,7 @@ target\release\LanAudioTray.exe
 - Release 配置为 `lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`。
 - `.cargo/config.toml` 使用 `+crt-static`，所以不需要 VC++ 运行库。
 - 依赖：`wasapi 0.28`（MIT）、`windows 0.62`（MIT OR Apache-2.0）。
+- 图标：`assets/LanAudio.ico` 由 `scripts/make_icon.py` 生成；修改图标后重新运行脚本并构建（需要 Pillow）。
 - `dist/` 已被 `.gitignore` 忽略；发布包请上传到 GitHub Releases，不要提交二进制到仓库。
 
 ### 测试
@@ -324,6 +327,7 @@ src/
   output.rs     WASAPI 播放/设备枚举
   volume.rs     运行时音量/静音
   win.rs        Win32 事件、线程、停止信号
+assets/         应用图标（.ico 源文件与 PNG 预览）
 tests/          UDP 回环、Ctrl+C 集成测试
 benches/        重采样基准
 reports/        可靠性、性能、截图和原始测量
