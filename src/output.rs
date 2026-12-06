@@ -317,6 +317,37 @@ pub fn pick(
     Ok((device, name))
 }
 
+/// A playback endpoint, for the settings window's device list.
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub id: String,
+}
+
+/// Every render endpoint Windows currently lists, in a stable order.
+pub fn playback_devices() -> Result<Vec<DeviceInfo>, String> {
+    let enumerator = DeviceEnumerator::new().map_err(|error| error.to_string())?;
+    let all = enumerator
+        .get_device_collection(Direction::Render)
+        .map_err(|error| error.to_string())?;
+    let count = all.get_nbr_devices().map_err(|error| error.to_string())?;
+    let mut devices = Vec::new();
+    for index in 0..count {
+        let Ok(device) = all.get_device_at_index(index) else {
+            continue;
+        };
+        let Ok(name) = device.get_friendlyname() else {
+            continue;
+        };
+        let Ok(id) = device.get_id() else {
+            continue;
+        };
+        devices.push(DeviceInfo { name, id });
+    }
+    devices.sort_by_key(|a| a.name.to_lowercase());
+    Ok(devices)
+}
+
 /// Turn the player's stereo floats into the bytes the device wants.
 ///
 /// Channel 0 is left and channel 1 is right; any further channels are silent.

@@ -95,6 +95,17 @@ pub fn wait_any(handles: &[HANDLE], ms: u32) -> Option<usize> {
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
+/// What the audio paths need from a stop signal.
+///
+/// The CLI's process-wide [`Stop`] and the GUI's per-session [`SessionStop`]
+/// both provide it, so neither audio path has to know which one it is running
+/// under.
+pub trait StopSignal: Send + Sync {
+    fn handle(&self) -> HANDLE;
+    fn is_stopped(&self) -> bool;
+    fn set(&self);
+}
+
 /// The one stop signal of the process: Ctrl+C, Ctrl+Break, the console
 /// closing, or an error that leaves nothing to do.
 ///
@@ -130,12 +141,76 @@ impl Stop {
     }
 }
 
+impl StopSignal for Stop {
+    fn handle(&self) -> HANDLE {
+        self.event.handle()
+    }
+
+    fn is_stopped(&self) -> bool {
+        STOP_FLAG.load(Ordering::Acquire)
+    }
+
+    fn set(&self) {
+        STOP_FLAG.store(true, Ordering::Release);
+        self.event.set();
+    }
+}
+
 impl Drop for Stop {
     fn drop(&mut self) {
         STOP_EVENT.store(ptr::null_mut(), Ordering::Release);
         let handler: PHANDLER_ROUTINE = Some(console_handler);
         unsafe {
             let _ = SetConsoleCtrlHandler(handler, false);
+        }
+    }
+}
+
+/// A stop signal for one audio session, independent of the process.
+///
+/// The GUI can start, stop and start again without touching the console
+/// handler's static state. Each session owns its own event and flag, so an
+/// old session cannot stop a new one.
+pub struct SessionStop {
+    event: Event,
+    stopped: AtomicBool,
+}
+
+impl SessionStop {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            event: Event::new()?,
+            stopped: AtomicBool::new(false),
+        })
+    }
+}
+
+impl StopSignal for SessionStop {
+    fn handle(&self) -> HANDLE {
+        self.event.handle()
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn set(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.event.set();
+    }
+}
+
+/// Sets the session's stop signal if the thread unwinds from a panic.
+///
+/// A normal return must not look like an external stop: the controller uses
+/// that difference to report a worker that ended without being asked to. A
+/// worker that returns an error sets the signal itself before returning.
+pub struct StopOnDrop(pub std::sync::Arc<dyn StopSignal>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.set();
         }
     }
 }

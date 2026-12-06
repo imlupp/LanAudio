@@ -13,6 +13,15 @@
 /two-hours*.log
 /v02-*.log
 /v02-*.log.err
+/v03-*.log
+/v03-*.log.err
+/gui-*.log
+/cli-*.log
+/shot-*.log
+/gui-perf*
+/cli-perf*
+/config.ini
+/LanAudio.zip
 /perf-*.log
 /perf-*.out
 /perf-*.err

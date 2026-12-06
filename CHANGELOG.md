@@ -1,5 +1,50 @@
 # Changelog
 
+## V0.3 — 2026-12-06
+
+轻量桌面版：三项可靠性修复、Win32 托盘与原生设置窗口、运行时音量/静音、可选本地配置。音频架构仍是 V0.2 的两线程 + 有界环形缓冲 + PI 时钟补偿，没有重写 WASAPI、Jitter Buffer、Drift Controller 或 Resampler。
+
+### 可靠性
+
+- **新流在初始包大量丢失后仍能接管**（`src/buffer/jitter.rs`）
+  - 删除“同源新流 seq ≤ 64 / frame_pos ≤ 0.32 s”的限制；该限制会把从中途开始接收的新流当成旧流。
+  - 同源新流仍需当前流安静 30 ms，并贡献 3 个**不同**且序号推进的包；异源仍需 750 ms 安静和 1.5 s 防抢占保持。
+  - 退休表从 8 项增到 16 项，接管后旧 stream id 的延迟包被拒绝。
+  - 新增 seq=200、seq=1000、1 秒初始丢失、双发送端、换端口、静音 30 秒等回归测试。
+  - 明确边界：若一个已被挤出 16 项退休表的旧流，恰好以连续包在安静期到达，仅靠 UDP 头无法与“中途开始的新流”区分；这是无状态协议不可消除的歧义。
+
+- **候选流去重**（`src/buffer/jitter.rs`）
+  - `Candidate` 增加 `SeqTracker`；重复/过旧序号不增加票数，也不刷新候选存活时间。
+  - 小范围乱序仍计为不同包；序号回绕由 `SeqTracker` 处理。
+  - 候选超时 2 秒；候选来源地址变化时重新开始。
+  - 新增重复三次、10/10/11/12、10/12/11、回绕、超时、异源候选测试。
+
+- **工作线程异常传播**（`src/receiver.rs`、`src/sender.rs`、`src/win.rs`）
+  - 接收端 `finish_workers()` 正确处理 `JoinHandle::join()` 的 panic；网络线程和音频线程 panic 都变成 `Err`。
+  - 已记录的业务错误优先于 panic 文本，避免覆盖更具体的原因。
+  - `StopOnDrop` 在工作线程 panic 展开时设置停止事件；普通错误由 worker 自己设置停止事件；另一个线程和主线程不会被留在 5 秒后备等待里。
+  - 如果 worker 正常返回但没有任何停止请求，CLI 现在返回错误（`stopped without being asked to`），不再静默退出码 0。
+  - `udp_thread()` 现在返回 `Result`；socket 关闭、非 `WouldBlock` 接收错误都会记录并停止。
+  - 发送端同样把 capture 线程 panic 变成可读错误；新增 `join_worker()` 测试。
+  - 新增 6 个接收端/发送端线程错误测试，覆盖正常停止、网络 panic、音频 panic、裸 `Err`、业务错误优先。
+
+### 桌面版
+
+- 新增 `LanAudioTray.exe`（`#![windows_subsystem = "windows"]`）与 `LanAudio.exe` 两个入口，共享同一个 `lanaudio` library；托盘不启动 CLI 子进程。
+- 原生 Win32：`CreateWindowExW`、`GetMessageW`/`DispatchMessageW`、`Shell_NotifyIconW`、`TrackPopupMenu`、Edit/ComboBox/Button/Trackbar。
+- 托盘：左键/双击打开设置，右键菜单显示状态、打开设置、启动/停止、静音、退出；关闭窗口隐藏到托盘；`NIM_SETVERSION` 使用 `NOTIFYICON_VERSION_4`；`TaskbarCreated` 重新添加图标；退出 `NIM_DELETE`。
+- 设置窗口：接收/发送模式、监听端口、目标 IP/端口、播放/采集设备、接收缓冲、音量 0–100%、静音、启动/停止、状态。
+- `EngineController`：每次启动创建独立 `SessionStop`，支持启动→停止→再启动；窗口隐藏不停止音频；工作线程完成后 `PostMessage(WM_APP+2)` 通知 UI，不轮询。
+- 运行时音量：`VolumeControl` 用 `AtomicU32` 保存合法 `f32` 增益、`AtomicBool` 保存静音；音频线程每块读取；10 ms 线性增益斜坡；不重建 WASAPI、不重置 Jitter Buffer。
+- 配置：程序目录 `config.ini`，只在“保存设置”时写入；临时文件 + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`；无配置文件、配置损坏、目录只读都可运行。
+- 新增 `reports/screenshots/`：真实运行的 Receiver、Sender、托盘菜单、静音音量界面。
+
+### 性能
+
+- V0.3 GUI 接收端（窗口隐藏）30 秒实测约 0.47–0.99% 单核、18–20 MB Working Set；窗口显示约 1.15–1.51% 单核。详见 `reports/performance.md`。
+- 隐藏窗口后停止 1 秒 UI 定时器；状态文本/按钮/静音框只在变化时更新；停止状态 CPU 实测为 0。
+- 未新增音频线程、未引入 GPU/WebView/Electron/Tauri，未改变游戏电脑系统主音量。
+
 ## V0.2 — 2026-12-06
 
 可靠性修复、游戏电脑资源占用优化与正式性能验收。保留 V0.1 的两线程 + 有界环形缓冲 + 基于缓冲深度的 PI 时钟补偿架构，没有重写。

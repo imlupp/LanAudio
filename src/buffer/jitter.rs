@@ -50,16 +50,11 @@ const TAKEOVER_PACKETS: u8 = 3;
 /// this long unless the new stream itself has gone quiet. This is the anti-
 /// flapping hold-down for two senders aimed at the same receiver.
 const TAKEOVER_HOLD: Duration = Duration::from_millis(1_500);
-/// A same-address restart begins at sequence zero and frame zero. Allowing a
-/// few dozen packets covers a lossy start without mistaking a delayed packet
-/// from the middle of the old stream for a restart.
-const RESTART_SEQ_LIMIT: u32 = 64;
-const RESTART_POS_LIMIT: u64 = RESTART_SEQ_LIMIT as u64 * MAX_BLOCK;
 /// A candidate that has not been seen for this long is forgotten.
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Old stream ids kept so that a delayed packet cannot take control back. The
 /// array is fixed: this is the only per-sender history, and it never grows.
-const RETIRED_STREAMS: usize = 8;
+const RETIRED_STREAMS: usize = 16;
 
 /// A stream id that has been replaced. Old packets carrying it are ignored.
 #[derive(Clone, Copy)]
@@ -69,12 +64,17 @@ struct Retired {
 }
 
 /// A stream that is trying to take over from the current one.
-#[derive(Clone, Copy)]
+///
+/// The sequence tracker is what makes the packet count mean "distinct packets
+/// that advance the candidate", not "datagrams that happened to arrive". A
+/// duplicate cannot vote twice, and a small reorder still advances the count.
 struct Candidate {
     stream_id: u32,
     source: SocketAddr,
     packets: u8,
+    started: Instant,
     last_seen: Instant,
+    seq: SeqTracker,
 }
 
 struct Shared {
@@ -264,23 +264,6 @@ impl Writer {
             return false;
         }
         let same_source = self.source == Some(source);
-        // A same-address restart starts at sequence zero and frame zero. If a
-        // candidate is already being followed, later packets of it may have
-        // any sequence number: the first few may simply have been lost.
-        let known_candidate = self.candidate.is_some_and(|candidate| {
-            candidate.stream_id == hdr.stream_id
-                && candidate.source == source
-                && now.saturating_duration_since(candidate.last_seen) <= CANDIDATE_TIMEOUT
-        });
-        if same_source
-            && !known_candidate
-            && (hdr.seq > RESTART_SEQ_LIMIT || hdr.frame_pos > RESTART_POS_LIMIT)
-        {
-            // Too far into a stream to be a fresh start from this socket, so
-            // it is a delayed packet from a session already replaced.
-            c.rx_old_stream.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
         if !same_source
             && self
                 .last_takeover
@@ -293,29 +276,51 @@ impl Writer {
             return false;
         }
 
-        let candidate = match self.candidate {
-            Some(mut candidate)
-                if candidate.stream_id == hdr.stream_id
-                    && candidate.source == source
-                    && now.saturating_duration_since(candidate.last_seen) <= CANDIDATE_TIMEOUT =>
-            {
+        let fresh = |hdr: &PacketHeader, now: Instant| Candidate {
+            stream_id: hdr.stream_id,
+            source,
+            packets: 1,
+            started: now,
+            last_seen: now,
+            seq: SeqTracker::new(),
+        };
+        let known = self.candidate.as_ref().is_some_and(|candidate| {
+            candidate.stream_id == hdr.stream_id
+                && candidate.source == source
+                && now.saturating_duration_since(candidate.started) <= CANDIDATE_TIMEOUT
+                && now.saturating_duration_since(candidate.last_seen) <= CANDIDATE_TIMEOUT
+        });
+        let mut candidate = if known {
+            self.candidate.take().expect("checked just above")
+        } else {
+            let mut candidate = fresh(hdr, now);
+            candidate.seq.observe(hdr.seq);
+            self.candidate = Some(candidate);
+            c.rx_ignored_source.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+
+        match candidate.seq.observe(hdr.seq) {
+            SeqEvent::Duplicate | SeqEvent::TooOld => {
+                // A repeated datagram is not a second packet of the stream.
+                // It also must not keep a stale candidate alive.
+                self.candidate = Some(candidate);
+                c.rx_ignored_source.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            _ => {
                 candidate.packets = candidate.packets.saturating_add(1);
                 candidate.last_seen = now;
-                candidate
             }
-            _ => Candidate {
-                stream_id: hdr.stream_id,
-                source,
-                packets: 1,
-                last_seen: now,
-            },
-        };
+        }
         self.candidate = Some(candidate);
+
         let quiet = if same_source {
             SAME_SOURCE_QUIET
         } else {
             OTHER_SOURCE_QUIET
         };
+        let candidate = self.candidate.as_ref().expect("stored just above");
         if candidate.packets < TAKEOVER_PACKETS
             || now.saturating_duration_since(self.last_seen) < quiet
         {
@@ -339,8 +344,10 @@ impl Writer {
     }
 
     /// Remember the stream that is being replaced. The ring is fixed size: an
-    /// ancient packet may eventually fall out of it, but the restart-shape
-    /// check in [`Self::consider`] still stops the common case.
+    /// ancient packet may eventually fall out of it. That is the unavoidable
+    /// ambiguity of a stateless protocol: a continuous burst from an evicted
+    /// old stream, arriving during a quiet gap, looks exactly like a new
+    /// stream that started mid-sequence.
     fn retire_current(&mut self) {
         if !self.started {
             return;
@@ -1170,6 +1177,160 @@ mod tests {
         for k in 0..240 {
             assert_eq!(value(buf[2 * k], buf[2 * k + 1]), code(5 * 240 + k as u64));
         }
+    }
+
+    fn takes_over_from(seq: u32) {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_030);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        // The sender has been running for a while before the receiver hears
+        // it: the first packets are not merely a few milliseconds late.
+        for i in 0..3u32 {
+            push_at(
+                &mut w,
+                2,
+                seq + i,
+                (seq + i) as u64 * 240,
+                a,
+                at + Duration::from_millis(40 + 5 * i as u64),
+            );
+        }
+        assert_ne!(r.headline().epoch, first, "seq {seq} did not take over");
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 2);
+        assert_eq!(r.headline().frontier, (seq + 3) as u64 * 240);
+    }
+
+    #[test]
+    fn a_new_stream_that_starts_at_two_hundred_takes_over() {
+        takes_over_from(200);
+    }
+
+    #[test]
+    fn a_new_stream_that_starts_at_one_thousand_takes_over() {
+        takes_over_from(1_000);
+    }
+
+    #[test]
+    fn a_candidate_made_only_of_duplicates_never_takes_over() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_031);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        // Three copies of one datagram are one packet, not three.
+        for ms in [40u64, 45, 50] {
+            push_at(&mut w, 2, 10, 2_400, a, at + Duration::from_millis(ms));
+        }
+        assert_eq!(r.headline().epoch, first);
+        assert_eq!(counters.epochs.load(Ordering::Relaxed), 1);
+        // Once real packets advance the candidate, it is believed.
+        push_at(&mut w, 2, 11, 2_640, a, at + Duration::from_millis(55));
+        push_at(&mut w, 2, 12, 2_880, a, at + Duration::from_millis(60));
+        assert_ne!(r.headline().epoch, first);
+    }
+
+    #[test]
+    fn a_candidate_counts_reordering_but_not_the_repeated_packet() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_032);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        for (seq, ms) in [(10u32, 40u64), (10, 45), (11, 50), (12, 55)] {
+            push_at(
+                &mut w,
+                2,
+                seq,
+                seq as u64 * 240,
+                a,
+                at + Duration::from_millis(ms),
+            );
+        }
+        assert_ne!(r.headline().epoch, first);
+    }
+
+    #[test]
+    fn a_candidate_accepts_a_small_reorder() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_033);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        for (seq, ms) in [(10u32, 40u64), (12, 45), (11, 50)] {
+            push_at(
+                &mut w,
+                2,
+                seq,
+                seq as u64 * 240,
+                a,
+                at + Duration::from_millis(ms),
+            );
+        }
+        assert_ne!(r.headline().epoch, first);
+    }
+
+    #[test]
+    fn a_candidate_that_times_out_starts_again() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_034);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        push_at(&mut w, 2, 10, 2_400, a, at + Duration::from_millis(40));
+        // More than CANDIDATE_TIMEOUT later: the old vote is gone.
+        push_at(&mut w, 2, 11, 2_640, a, at + Duration::from_millis(2_100));
+        push_at(&mut w, 2, 12, 2_880, a, at + Duration::from_millis(2_105));
+        assert_eq!(r.headline().epoch, first, "two votes must not be enough");
+        push_at(&mut w, 2, 13, 3_120, a, at + Duration::from_millis(2_110));
+        assert_ne!(r.headline().epoch, first);
+    }
+
+    #[test]
+    fn a_candidate_from_another_source_starts_over() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_035);
+        let b = source(40_036);
+        let c = source(40_037);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        push_at(&mut w, 2, 10, 2_400, b, at + Duration::from_millis(40));
+        // A packet from a third address replaces the candidate, so the two
+        // packets from b never add up with c's.
+        push_at(&mut w, 3, 10, 2_400, c, at + Duration::from_millis(800));
+        push_at(&mut w, 3, 11, 2_640, c, at + Duration::from_millis(805));
+        assert_eq!(r.headline().epoch, first);
+        push_at(&mut w, 3, 12, 2_880, c, at + Duration::from_millis(810));
+        assert_ne!(r.headline().epoch, first);
+    }
+
+    #[test]
+    fn a_candidate_survives_sequence_wrap() {
+        let counters = Arc::new(Counters::default());
+        let (mut w, r) = new(48_000, counters.clone());
+        let at = Instant::now();
+        let a = source(40_038);
+        push_at(&mut w, 1, 0, 0, a, at);
+        let first = r.headline().epoch;
+        for (i, seq) in [u32::MAX - 1, u32::MAX, 0].into_iter().enumerate() {
+            push_at(
+                &mut w,
+                2,
+                seq,
+                (seq as u64) * 240,
+                a,
+                at + Duration::from_millis(40 + 5 * i as u64),
+            );
+        }
+        assert_ne!(r.headline().epoch, first);
     }
 
     #[test]

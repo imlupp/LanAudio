@@ -1,0 +1,15 @@
+   Compiling lanaudio v0.3.0 (D:\AppData\GPTProject\LanAudio)
+    Finished `release` profile [optimized] target(s) in 14.26s
+     Running unittests src\lib.rs (target\release\build\lanaudio/5a974ca44e5be4fd\out\lanaudio-5a974ca44e5be4fd.exe)
+
+running 1 test
++0 ppm: depth 1920..2425, ratio 1.0000000, underruns 0, resyncs 0, max step 0.00740
++100 ppm: depth 1710..2661, ratio 1.0001000, underruns 0, resyncs 0, max step 0.00740
+-100 ppm: depth 1697..2649, ratio 0.9999000, underruns 0, resyncs 0, max step 0.00740
+test buffer::playback::tests::two_hours_at_every_clock_offset_stays_stable has been running for over 60 seconds
++500 ppm: depth 1863..2645, ratio 1.0005001, underruns 0, resyncs 0, max step 0.00741
+-500 ppm: depth 1712..2597, ratio 0.9994998, underruns 0, resyncs 0, max step 0.00740
+test buffer::playback::tests::two_hours_at_every_clock_offset_stays_stable ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 134 filtered out; finished in 80.50s
+

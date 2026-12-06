@@ -1,12 +1,112 @@
-# LanAudio V0.2 测试与验收说明
+# LanAudio V0.3 测试与验收说明
 
 本文件记录 **实际执行过的测试**、**可重复执行的命令**，以及 **尚未执行、需要真实硬件/双机环境的项目**。未执行的项目一律标 `NOT TESTED`，不写成通过。
 
 测试日期：2026-12-06。测试机：Ryzen 7 8845H（8 核 16 线程），Windows 11 10.0.26300，Rust 1.100.1 stable `x86_64-pc-windows-msvc`。
 
+V0.3 在 V0.2 基础上增加托盘/设置窗口/运行时音量，并修复三个审阅问题。V0.2 的历史测试记录保留在本文后半部分；V0.3 的新增结果在前半部分。
+
 ---
 
-## 1. 自动化检查
+## 0. V0.3 结果摘要
+
+| 项目 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --all-targets -- -D warnings` | PASS |
+| `cargo test` | PASS：lib 136 个测试（135 通过，1 个 2h 测试默认 ignored），`tests/localhost.rs` 4，`tests/signals.rs` 2 |
+| `cargo build --release --bins` | PASS：`LanAudio.exe`、`LanAudioTray.exe` |
+| 新流 seq=200 / seq=1000 / 前 1 秒丢失 | PASS（单元测试） |
+| 候选重复包、乱序、回绕、超时、异源 | PASS（单元测试） |
+| 接收/发送线程 panic 传播 | PASS（6 个线程错误测试） |
+| GUI 启动→停止→再启动 | PASS（10 次连续，最终仍可启动；30 次后资源稳定） |
+| 关闭窗口隐藏、托盘左键恢复 | PASS |
+| 托盘右键菜单 | PASS（截图 `reports/screenshots/tray-menu.png`） |
+| 音量 20%→50%→静音→取消静音，播放不中断 | PASS（状态计时连续） |
+| 配置保存/读取/损坏提示 | PASS |
+| 高 DPI（150%）窗口 | PASS（截图无重叠） |
+| 真实双机、2 小时墙钟、游戏帧时间、USB 拔插 | `NOT TESTED` |
+
+### 0.1 V0.3 新增/修改测试
+
+| 位置 | 测试 | 覆盖 |
+| --- | --- | --- |
+| `src/buffer/jitter.rs` | `a_new_stream_that_starts_at_two_hundred_takes_over` | 新流从 seq=200 开始 |
+| 同上 | `a_new_stream_that_starts_at_one_thousand_takes_over` | 新流从 seq=1000 开始 |
+| 同上 | `a_candidate_made_only_of_duplicates_never_takes_over` | 同一包重复三次不接管 |
+| 同上 | `a_candidate_counts_reordering_but_not_the_repeated_packet` | 10/10/11/12 |
+| 同上 | `a_candidate_accepts_a_small_reorder` | 10/12/11 |
+| 同上 | `a_candidate_that_times_out_starts_again` | 候选 2 秒超时 |
+| 同上 | `a_candidate_from_another_source_starts_over` | 候选来自不同 SocketAddr |
+| 同上 | `a_candidate_survives_sequence_wrap` | 候选序号回绕 |
+| `src/receiver.rs` | `a_clean_stop_is_not_an_error` | 正常停止 |
+| 同上 | `a_panicking_network_thread_is_an_error` | 网络线程 panic |
+| 同上 | `a_panicking_audio_thread_is_an_error` | 音频线程 panic |
+| 同上 | `a_worker_error_is_an_error_even_without_a_failure_slot` | 裸 Err |
+| 同上 | `a_recorded_business_error_wins_over_a_panic` | 业务错误优先 |
+| 同上 | `a_volume_ramp_is_continuous_and_ends_at_the_target` | 音量斜坡连续 |
+| 同上 | `a_volume_ramp_can_go_to_silence` | 音量到 0 |
+| `src/sender.rs` | `a_panicking_capture_thread_is_an_error` | 发送线程 panic |
+| `src/volume.rs` | `a_gain_is_clamped_and_a_bad_one_is_silence` | NaN/Inf/范围 |
+| 同上 | `mute_does_not_lose_the_gain` | 静音保留音量 |
+| `src/gui/config.rs` | 6 个配置测试 | 默认值、发送配置、坏值、GUI 音量上限、注释、原子替换 |
+| `src/output.rs` | `playback_devices()` | 设备枚举，供 GUI 下拉框使用 |
+
+### 0.2 V0.3 GUI 手工测试
+
+在真实运行的 `LanAudioTray.exe` 上执行：
+
+1. 双击启动：出现设置窗口，无控制台窗口；托盘图标出现。
+2. 接收模式：端口 47160，音量 20%，启动；用 CLI `send --tone 440` 打流；状态从“正在监听”变为“正在接收音频 · 00:11”。
+3. 播放中拖动音量 20%→50%：状态计时连续，没有重启、没有新设备打开日志。
+4. 勾选静音：复选框变为选中，状态仍“正在接收音频”；取消静音后音量仍是 50%。
+5. 关闭窗口：窗口隐藏，进程继续；托盘左键恢复窗口；重复 100 次，Working Set 17.8→17.9 MB，句柄 223→223。
+6. 连续启动/停止 30 次：最终状态“未启动”，Working Set 20.4 MB，句柄 266，线程 6；之后不再线性增长。
+7. 托盘右键菜单：显示“状态：正在接收音频 / 打开设置 / 停止 / 静音 / 退出”；截图见 `reports/screenshots/tray-menu.png`。
+8. 点击“退出”：进程结束，无残留 `LanAudio`/`LanAudioTray` 进程。
+9. 模拟 `TaskbarCreated`：窗口收到消息并重新调用 `Shell_NotifyIconW(NIM_ADD)`，进程不崩溃。
+10. 发送模式：填 `192.168.1.100:47120`，启动；状态“正在发送 · 00:01”；托盘菜单显示“停止”。
+11. 保存配置：程序目录生成 `config.ini`；重启后端口/音量/模式恢复。
+12. 损坏配置（`receiver.port=not-a-port`）：启动后状态和提示显示 `配置：line 2: bad port ...; using the default`，程序继续运行。
+13. 高 DPI 150%：截图 742×1031，控件无重叠、文字完整。
+
+### 0.3 V0.3 性能
+
+30 秒采样，tone，接收音量 0，同一台机器：
+
+| 场景 | CPU 单核 | CPU 整机 | Working Set | Private | 线程 | 句柄 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| V0.3 托盘，窗口显示，接收 | 1.15–1.51% | 0.072–0.094% | 18–20 MB | 3.0–3.2 MB | 10–12 | 268–293 |
+| V0.3 托盘，窗口隐藏，接收 | 0.47–0.99% | 0.029–0.062% | 18–20 MB | 3.0–3.1 MB | 9–10 | 267–292 |
+| V0.3 托盘，监听无音频 | 0.16–0.70% | 0.010–0.044% | 18–20 MB | 3.0 MB | 9–10 | 267 |
+| V0.3 托盘，停止 | 0% | 0% | 17.8–20.1 MB | 2.8 MB | 6–7 | 239–264 |
+| V0.3 托盘，发送 | 0.52% | 0.033% | 18–20 MB | 3.0 MB | 8 | 260–287 |
+| V0.2 CLI 接收（30 s，对照） | 0.47–0.99% | 0.029–0.062% | 11.6 MB | 2.1 MB | 8–9 | 218 |
+
+CPU 测量是 `TotalProcessorTime` 前后差 ÷ 墙钟；整机按 16 逻辑处理器换算。V0.2/V0.3 CLI 交替测量的范围重叠，差异在噪声内；GUI 隐藏模式与 CLI 同一量级，窗口显示增加约 0.4–0.7 个百分点单核。停止状态在加入文本/按钮/静音框“只在变化时更新”后实测为 0。详见 `reports/performance.md` 和 `reports/benchmark-results/v03-*.txt`。
+
+### 0.4 V0.3 截图
+
+- `reports/screenshots/receiver.png`：接收设置窗口（默认）。
+- `reports/screenshots/receiver-running.png`：接收中，20% 音量。
+- `reports/screenshots/sender.png`：发送设置窗口。
+- `reports/screenshots/tray-menu.png`：托盘右键菜单。
+- `reports/screenshots/volume-muted.png`：音量 20% + 静音。
+
+### 0.5 V0.3 未测试
+
+- 真实两台 Windows 电脑、真实有线/Wi-Fi 的连续播放：`NOT TESTED`。
+- 2 小时真实墙钟：`NOT TESTED`（V0.2 有 10 分钟墙钟 + 2 小时 × 5 偏差虚拟时间）。
+- 游戏 Average FPS、1% Low、P95/P99 frame time：`NOT TESTED`。
+- USB 声卡拔插、指定设备运行中消失/恢复：`NOT TESTED`。
+- 接收端“正在播放时”默认设备切换：默认切换在 V0.2 测过，V0.3 未单独重跑。
+- 音量变化的声学幅度测量：只验证了代码路径、状态连续和静音状态；没有用录音设备测振幅。
+- Explorer 真实重启后的托盘图标视觉恢复：只模拟了 `TaskbarCreated` 消息，未重启 Explorer 验证图标。
+- 程序目录只读时保存失败的实机验证：代码路径会返回错误并在状态栏提示，未在只读介质上实测。
+
+---
+
+## 1. 自动化检查（V0.2 历史）
 
 在仓库根目录执行：
 

@@ -1,4 +1,50 @@
-# LanAudio V0.2 可靠性报告
+# LanAudio 可靠性报告
+
+## V0.3 三项修复与桌面版（2026-12-06）
+
+### 1. 新流初始包大量丢失后无法接管
+
+**原始问题**：`Writer::consider()` 对同源新流要求 `seq <= 64` 且 `frame_pos <= 0.32 s`。如果发送端已经生成新流，但接收端断网 1 秒，恢复时新流 `seq` 可能已经是 200/1000，后续包会被持续当成旧流拒绝。
+
+**修改**：`src/buffer/jitter.rs` 删除 `RESTART_SEQ_LIMIT`/`RESTART_POS_LIMIT` 形状检查；同源候选仍需 30 ms 当前流安静 + 3 个不同且推进的包；退休表从 8 项增到 16 项。异源仍 750 ms 安静 + 1.5 s 保持。
+
+**测试**：`a_new_stream_that_starts_at_two_hundred_takes_over`、`a_new_stream_that_starts_at_one_thousand_takes_over`、`a_new_stream_survives_losing_its_first_packets`（原有）、`an_old_stream_cannot_take_back_after_a_new_one`、`a_restart_from_another_port_waits_for_the_old_source_to_go_quiet`、`a_stream_that_was_silent_for_thirty_seconds_comes_back`。全部 PASS。
+
+**保证**：同源新流只要当前流安静 30 ms、且连续收到 3 个不同推进包，就能接管；旧 stream id 在 16 项退休表内会被拒绝；候选状态固定大小、无锁、无分配。
+
+**边界**：如果旧流已经被挤出 16 项退休表，且它的连续延迟包恰好在当前流安静 30 ms 后到达，仅靠 UDP 头无法与“中途开始的新流”区分。这是无状态协议的歧义；要绝对区分需要会话开始时间/控制包，属于后续协议版本。
+
+### 2. 候选流重复包错误计数
+
+**原始问题**：`candidate.packets = candidate.packets.saturating_add(1)` 对每个数据报加一，同一个包重复三次也能满足 `TAKEOVER_PACKETS = 3`。
+
+**修改**：`Candidate` 增加 `SeqTracker`；`consider()` 对 `Duplicate`/`TooOld` 不加票、不刷新 `last_seen`；`InOrder`/`Advanced`/`Reordered` 才加票；候选 `started`/`last_seen` 都受 2 秒超时约束；来源地址变化时重新开始。
+
+**测试**：`a_candidate_made_only_of_duplicates_never_takes_over`、`a_candidate_counts_reordering_but_not_the_repeated_packet`（10/10/11/12）、`a_candidate_accepts_a_small_reorder`（10/12/11）、`a_candidate_that_times_out_starts_again`、`a_candidate_from_another_source_starts_over`、`a_candidate_survives_sequence_wrap`。全部 PASS。
+
+**保证**：重复包不能投票，也不能延长候选寿命；合理乱序仍能推进；正常流的丢包/乱序处理未改动。
+
+### 3. 工作线程 panic 被吞掉
+
+**原始问题**：`receiver::run()` 使用 `let _ = udp.join(); let _ = render.join();`，只检查 `failure.take()`；任一工作线程 panic 而业务错误槽为空时，主线程仍可能返回 `Ok(())`。
+
+**修改**：`src/receiver.rs` 新增 `finish_workers()`/`join_worker()`/`panic_message()`，两个 join 都检查；业务错误优先，其次 panic/裸 `Err`；`StopOnDrop` 在工作线程 panic 展开时设置停止事件，普通错误由 worker 自己设置；另一个线程和主线程不会被留在 5 秒后备等待；`udp_thread()` 返回 `Result`，socket 关闭/接收错误会记录并停止。`src/sender.rs` 同样新增 `join_worker()`，capture 线程 panic 变成可读错误。
+
+**测试**：`a_clean_stop_is_not_an_error`、`a_panicking_network_thread_is_an_error`、`a_panicking_audio_thread_is_an_error`、`a_worker_error_is_an_error_even_without_a_failure_slot`、`a_recorded_business_error_wins_over_a_panic`、`a_panicking_capture_thread_is_an_error`。全部 PASS。
+
+**保证**：CLI 异常退出返回非零；GUI `Engine::poll()` 把错误放进状态栏并显示窗口；正常停止仍返回 0；不使用 `catch_unwind` 隐藏异常；主线程不会永久等待已终止的工作线程（`is_finished` + join）；worker 正常返回但未被要求停止时也返回错误，不再静默退出 0。
+
+### 4. 桌面版生命周期
+
+- 每次 GUI 启动创建独立 `SessionStop`，不复制 CLI 的进程级 `Stop` 静态状态；支持启动→停止→再启动。
+- 关闭设置窗口只隐藏；`WM_DESTROY`/退出才停止引擎、删除托盘图标、释放字体/画刷。
+- 工作线程完成 `PostMessage(WM_APP+2)`，UI 用 `Engine::poll()` join；窗口隐藏时不做 1 秒 UI 轮询。
+- 启动/停止 30 次后资源稳定在约 20.4 MB / 266 句柄；没有继续线性增长。
+- 托盘 `NIM_ADD`/`NIM_SETVERSION`/`NIM_DELETE` 成对；`TaskbarCreated` 重新添加；退出后无残留进程。
+
+---
+
+## V0.2 可靠性报告（历史）
 
 测试日期：2026-12-06
 测试机：Ryzen 7 8845H（8 核 16 线程），Windows 11 10.0.26300

@@ -24,7 +24,7 @@ use crate::network::protocol::{
 };
 use crate::output;
 use crate::stats::{Counters, Reporter, Role};
-use crate::win::{self, Event, MmThread, Stop};
+use crate::win::{self, Event, MmThread, StopOnDrop, StopSignal};
 
 /// The port a receiver listens on unless it was told otherwise.
 pub const DEFAULT_PORT: u16 = 47120;
@@ -54,7 +54,11 @@ pub struct Options {
 }
 
 /// Send until the process is stopped.
-pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result<(), String> {
+pub fn run(
+    options: Options,
+    counters: Arc<Counters>,
+    stop: Arc<dyn StopSignal>,
+) -> Result<(), String> {
     let to = resolve(&options.to)?;
     let socket = UdpSocket::bind(("0.0.0.0", 0))
         .map_err(|error| format!("cannot open a socket: {error}"))?;
@@ -68,11 +72,20 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
     let worker = {
         let (tone_hz, device) = (options.tone, options.device.clone());
         let (counters, stop) = (counters.clone(), stop.clone());
+        let stop_on_drop = stop.clone();
+        let error_stop = stop.clone();
         thread::Builder::new()
             .name("capture".to_owned())
-            .spawn(move || match tone_hz {
-                Some(hz) => tone(&socket, to, hz, &counters, &stop),
-                None => capture(&socket, to, device.as_deref(), &counters, &stop),
+            .spawn(move || {
+                let _stop_on_drop = StopOnDrop(stop_on_drop);
+                let result = match tone_hz {
+                    Some(hz) => tone(&socket, to, hz, &counters, stop.as_ref()),
+                    None => capture(&socket, to, device.as_deref(), &counters, stop.as_ref()),
+                };
+                if result.is_err() {
+                    error_stop.set();
+                }
+                result
             })
             .map_err(|error| format!("cannot start the capture thread: {error}"))?
     };
@@ -86,10 +99,33 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
             win::wait_any(&[stop.handle()], 5_000);
         }
     }
+    let stopped = stop.is_stopped();
     stop.set();
-    match worker.join() {
+    let result = join_worker(worker);
+    if result.is_ok() && !stopped {
+        return Err("the capture thread stopped without being asked to".to_owned());
+    }
+    result
+}
+
+fn join_worker(handle: thread::JoinHandle<Result<(), String>>) -> Result<(), String> {
+    match handle.join() {
         Ok(result) => result,
-        Err(_) => Err("the capture thread panicked".to_owned()),
+        Err(payload) => Err(format!(
+            "the capture thread panicked: {}",
+            panic_message(payload)
+        )),
+    }
+}
+
+/// The text a panicking thread left behind, for the process's error message.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_owned()
     }
 }
 
@@ -370,7 +406,7 @@ fn watch_devices(change: &Arc<Event>) -> Option<DeviceEventRegistration> {
 /// and is temporarily gone. The first is reported; the second is waited for.
 fn open_source(
     wanted: Option<&str>,
-    stop: &Stop,
+    stop: &dyn StopSignal,
     change: &Event,
     had_device: bool,
 ) -> Result<Option<Source>, String> {
@@ -403,7 +439,7 @@ fn capture(
     to: SocketAddr,
     wanted: Option<&str>,
     counters: &Counters,
-    stop: &Stop,
+    stop: &dyn StopSignal,
 ) -> Result<(), String> {
     initialize_mta()
         .ok()
@@ -525,7 +561,7 @@ fn tone(
     to: SocketAddr,
     hz: f32,
     counters: &Counters,
-    stop: &Stop,
+    stop: &dyn StopSignal,
 ) -> Result<(), String> {
     let mut sender = Sender::new(socket, to, counters);
     let mut samples = [0i16; PACKET_SAMPLES];
@@ -714,5 +750,13 @@ mod tests {
         assert_eq!(with_default_port("[::1]:5000"), "[::1]:5000");
         assert_eq!(with_default_port("host"), "host:47120");
         assert_eq!(with_default_port("host:5000"), "host:5000");
+    }
+
+    #[test]
+    fn a_panicking_capture_thread_is_an_error() {
+        let handle = thread::spawn(|| -> Result<(), String> { panic!("capture exploded") });
+        let why = join_worker(handle).unwrap_err();
+        assert!(why.contains("capture thread panicked"), "{why}");
+        assert!(why.contains("capture exploded"), "{why}");
     }
 }

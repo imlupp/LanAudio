@@ -13,7 +13,7 @@ use lanaudio::cli::{self, Command};
 use lanaudio::receiver;
 use lanaudio::sender;
 use lanaudio::stats::Counters;
-use lanaudio::win::Stop;
+use lanaudio::win::{Stop, StopSignal};
 use lanaudio::{say, say_raw};
 
 fn main() -> ExitCode {
@@ -53,7 +53,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            receiver::run(options, Arc::new(Counters::default()), stop)
+            let volume = Arc::new(lanaudio::volume::VolumeControl::new(options.volume));
+            receiver::run(options, Arc::new(Counters::default()), stop, volume)
         }
     };
 
@@ -66,7 +67,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn install_stop() -> Result<Arc<Stop>, String> {
+fn install_stop() -> Result<Arc<dyn StopSignal>, String> {
     let stop = Stop::install().map_err(|error| format!("cannot watch for Ctrl+C: {error}"))?;
     Ok(Arc::new(stop))
 }

@@ -8,12 +8,14 @@
 pub mod audio;
 pub mod buffer;
 pub mod cli;
+pub mod gui;
 pub mod network;
 pub mod output;
 pub mod receiver;
 pub mod say;
 pub mod sender;
 pub mod stats;
+pub mod volume;
 pub mod win;
 
 pub use network::protocol;

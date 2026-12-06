@@ -25,7 +25,8 @@ use crate::buffer::playback::{MAX_BLOCK, Playback};
 use crate::network::protocol::{self, MAX_DATAGRAM_LEN};
 use crate::output::{self, Sink};
 use crate::stats::{Counters, Reporter, Role};
-use crate::win::{self, Event, MmThread, SocketEvent, Stop};
+use crate::volume::VolumeControl;
+use crate::win::{self, Event, MmThread, SocketEvent, StopOnDrop, StopSignal};
 
 /// The receive buffer asked of the socket: a quarter of a second of audio at
 /// the default packet size, so that a burst of packets is never dropped by the
@@ -51,7 +52,12 @@ pub struct Options {
 ///
 /// Returns an error only if the receiver cannot be set up or the audio device
 /// fails in a way that trying again cannot mend.
-pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result<(), String> {
+pub fn run(
+    options: Options,
+    counters: Arc<Counters>,
+    stop: Arc<dyn StopSignal>,
+    volume: Arc<VolumeControl>,
+) -> Result<(), String> {
     let socket = bind(options.port)?;
     say!(
         "listening on port {}{}",
@@ -73,14 +79,22 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
     let (handoff, first) = mpsc::channel();
     let render = {
         let (options, counters) = (options.clone(), counters.clone());
+        let volume = volume.clone();
         let (idle, wake, change) = (idle.clone(), wake.clone(), change.clone());
         let (stop, failure) = (stop.clone(), failure.clone());
+        let stop_on_drop = stop.clone();
+        let error_stop = stop.clone();
         thread::Builder::new()
             .name("render".to_owned())
             .spawn(move || {
-                render_thread(
-                    options, counters, idle, wake, change, stop, failure, handoff,
-                )
+                let _stop_on_drop = StopOnDrop(stop_on_drop);
+                let result = render_thread(
+                    options, counters, volume, idle, wake, change, stop, failure, handoff,
+                );
+                if result.is_err() {
+                    error_stop.set();
+                }
+                result
             })
             .map_err(|error| error.to_string())?
     };
@@ -94,23 +108,51 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
         }
         Err(_) => {
             stop.set();
-            let _ = render.join();
-            return Err("the audio thread stopped before it started".to_owned());
+            return match render.join() {
+                Ok(Ok(())) => Err("the audio thread stopped before it started".to_owned()),
+                Ok(Err(why)) => Err(why),
+                Err(payload) => Err(format!(
+                    "the audio thread panicked before it started: {}",
+                    panic_message(payload)
+                )),
+            };
         }
     };
 
     let udp = {
         let (counters, idle, wake) = (counters.clone(), idle.clone(), wake.clone());
-        let (stop, failure) = (stop.clone(), failure.clone());
+        let (worker_stop, failure) = (stop.clone(), failure.clone());
+        let stop_on_drop = worker_stop.clone();
         let from = options.from;
-        thread::Builder::new()
+        match thread::Builder::new()
             .name("udp".to_owned())
             .spawn(move || {
-                udp_thread(
-                    socket, writer, &counters, &idle, &wake, &stop, from, &failure,
+                let _stop_on_drop = StopOnDrop(stop_on_drop);
+                let result = udp_thread(
+                    socket,
+                    writer,
+                    &counters,
+                    &idle,
+                    &wake,
+                    worker_stop.as_ref(),
+                    from,
+                    &failure,
                 );
-            })
-            .map_err(|error| error.to_string())?
+                if result.is_err() {
+                    worker_stop.set();
+                }
+                result
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                // The render thread is already running. Do not detach it:
+                // signal it and wait, or a failed start would leave a live
+                // audio thread behind.
+                stop.set();
+                let _ = render.join();
+                return Err(format!("cannot start the network thread: {error}"));
+            }
+        }
     };
 
     // Wait for either thread to stop, which means the receiver is over.
@@ -125,13 +167,52 @@ pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result
             win::wait_any(&[stop.handle()], 5_000);
         }
     }
+    let stopped = stop.is_stopped();
     stop.set();
-    let _ = udp.join();
-    let _ = render.join();
+    let result = finish_workers(udp, render, &failure);
+    if result.is_ok() && !stopped {
+        return Err("the receiver stopped without being asked to".to_owned());
+    }
+    result
+}
 
-    match failure.take() {
-        Some(why) => Err(why),
-        None => Ok(()),
+/// Join both workers and turn a panic into an error.
+///
+/// A business error recorded by a worker is reported first: it says more than
+/// "the thread panicked". Only when no worker recorded one does a panic or a
+/// bare `Err` become the process's error.
+fn finish_workers(
+    udp: thread::JoinHandle<Result<(), String>>,
+    render: thread::JoinHandle<Result<(), String>>,
+    failure: &Failure,
+) -> Result<(), String> {
+    let udp_result = join_worker("network", udp);
+    let render_result = join_worker("audio", render);
+    if let Some(why) = failure.take() {
+        return Err(why);
+    }
+    udp_result?;
+    render_result?;
+    Ok(())
+}
+
+fn join_worker(name: &str, handle: thread::JoinHandle<Result<(), String>>) -> Result<(), String> {
+    match handle.join() {
+        Ok(result) => result,
+        Err(payload) => Err(format!(
+            "the {name} thread panicked: {}",
+            panic_message(payload)
+        )),
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_owned()
     }
 }
 
@@ -172,11 +253,14 @@ struct Render {
     options: Options,
     sink: Sink,
     player: Playback,
+    volume: Arc<VolumeControl>,
+    /// The gain last written to the device, for the short ramp to a new one.
+    gain: f32,
     counters: Arc<Counters>,
     idle: Arc<AtomicBool>,
     wake: Arc<Event>,
     change: Arc<Event>,
-    stop: Arc<Stop>,
+    stop: Arc<dyn StopSignal>,
     /// Whether a device has ever opened. A named device that was never found
     /// is a typo; one that disappears later is waited for.
     opened_once: bool,
@@ -189,10 +273,11 @@ struct Render {
 fn render_thread(
     options: Options,
     counters: Arc<Counters>,
+    volume: Arc<VolumeControl>,
     idle: Arc<AtomicBool>,
     wake: Arc<Event>,
     change: Arc<Event>,
-    stop: Arc<Stop>,
+    stop: Arc<dyn StopSignal>,
     failure: Failure,
     handoff: mpsc::Sender<Result<jitter::Writer, String>>,
 ) -> Result<(), String> {
@@ -203,7 +288,7 @@ fn render_thread(
     // Windows should schedule this thread as an audio thread, not as a game.
     let _mmcss = MmThread::audio();
 
-    let sink = match open_sink(options.device.as_deref(), &stop, &change, false) {
+    let sink = match open_sink(options.device.as_deref(), stop.as_ref(), &change, false) {
         Ok(Some(sink)) => sink,
         Ok(None) => return Ok(()),
         Err(why) => {
@@ -226,6 +311,8 @@ fn render_thread(
         options,
         sink,
         player,
+        gain: volume.effective_gain(),
+        volume,
         counters,
         idle,
         wake,
@@ -265,7 +352,7 @@ fn watch_devices(change: &Arc<Event>) -> Option<DeviceEventRegistration> {
 /// back or another one becomes the default.
 fn open_sink(
     wanted: Option<&str>,
-    stop: &Stop,
+    stop: &dyn StopSignal,
     change: &Event,
     had_device: bool,
 ) -> Result<Option<Sink>, String> {
@@ -422,8 +509,17 @@ impl Render {
         let mut left = limit.map_or(free, |limit| free.min(limit)) as usize;
         while left > 0 {
             let frames = left.min(MAX_BLOCK);
-            self.player
-                .render(frames, &mut self.out, self.options.volume);
+            let target = self.volume.effective_gain();
+            if (target - self.gain).abs() <= 1e-6 {
+                self.player.render(frames, &mut self.out, target);
+            } else {
+                // One block is 10 ms at 48 kHz: short enough not to be heard
+                // as a step, long enough not to be a click. The buffer keeps
+                // playing; nothing is reset and the device is not touched.
+                self.player.render(frames, &mut self.out, 1.0);
+                ramp_gain(&mut self.out, frames, self.gain, target);
+                self.gain = target;
+            }
             self.sink.write(frames, &self.out, &mut self.bytes)?;
             left -= frames;
         }
@@ -493,7 +589,7 @@ impl Render {
         self.player.suspend();
         let Some(sink) = open_sink(
             self.options.device.as_deref(),
-            &self.stop,
+            self.stop.as_ref(),
             &self.change,
             self.opened_once,
         )?
@@ -513,6 +609,25 @@ impl Render {
     }
 }
 
+/// Ramp every frame from `from` to `to`, with the last frame reaching `to`.
+///
+/// A volume move is spread over the block that is being written, so it is a
+/// slope rather than a step. The clamp is the same one the playback path uses,
+/// so a GUI gain of 1.0 can never leave the device's range.
+fn ramp_gain(out: &mut [f32], frames: usize, from: f32, to: f32) {
+    let step = (to - from) / frames as f32;
+    for (k, frame) in out[..frames * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let gain = from + step * (k + 1) as f32;
+        frame[0] = (frame[0] * gain).clamp(-1.0, 1.0);
+        frame[1] = (frame[1] * gain).clamp(-1.0, 1.0);
+    }
+}
+
 /// Take packets off the socket until the receiver is stopped.
 #[allow(clippy::too_many_arguments)]
 fn udp_thread(
@@ -521,16 +636,17 @@ fn udp_thread(
     counters: &Counters,
     idle: &AtomicBool,
     wake: &Event,
-    stop: &Stop,
+    stop: &dyn StopSignal,
     from: Option<IpAddr>,
     failure: &Failure,
-) {
+) -> Result<(), String> {
     let watch = match SocketEvent::new(&socket) {
         Ok(watch) => watch,
         Err(error) => {
-            failure.set(format!("cannot watch the socket: {error}"));
+            let why = format!("cannot watch the socket: {error}");
+            failure.set(why.clone());
             stop.set();
-            return;
+            return Err(why);
         }
     };
     let mut datagram = [0u8; MAX_DATAGRAM_LEN + 1];
@@ -544,33 +660,128 @@ fn udp_thread(
         }
         match woken {
             Some((true, _)) => {}
+            Some((false, true)) => {
+                let why = "the UDP socket closed".to_owned();
+                failure.set(why.clone());
+                stop.set();
+                return Err(why);
+            }
             _ => continue,
         }
         // Take everything the socket has; the next recv is what says it is
         // empty again.
-        while let Ok((len, from_addr)) = socket.recv_from(&mut datagram) {
-            counters.rx_datagrams.fetch_add(1, Ordering::Relaxed);
-            if let Some(wanted) = from
-                && from_addr.ip() != wanted
-            {
-                counters.rx_rejected.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let Ok((header, payload)) = protocol::decode(&datagram[..len]) else {
-                counters.rx_invalid.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            // One definition of received bytes: the whole LanAudio datagram,
-            // header included, counted once here and nowhere else. The writer
-            // counts the packet and decides whether the stream may have it.
-            counters.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-            writer.push_from(&header, payload, from_addr);
-            // The player may have let the device go: this is what brings it
-            // back. Checking before and after the push closes the window
-            // where the player goes idle between the two.
-            if idle.load(Ordering::Acquire) {
-                wake.set();
+        loop {
+            match socket.recv_from(&mut datagram) {
+                Ok((len, from_addr)) => {
+                    counters.rx_datagrams.fetch_add(1, Ordering::Relaxed);
+                    if let Some(wanted) = from
+                        && from_addr.ip() != wanted
+                    {
+                        counters.rx_rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Ok((header, payload)) = protocol::decode(&datagram[..len]) else {
+                        counters.rx_invalid.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    // One definition of received bytes: the whole LanAudio
+                    // datagram, header included, counted once here and nowhere
+                    // else. The writer counts the packet and decides whether
+                    // the stream may have it.
+                    counters.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    writer.push_from(&header, payload, from_addr);
+                    // The player may have let the device go: this is what
+                    // brings it back. Checking before and after the push closes
+                    // the window where the player goes idle between the two.
+                    if idle.load(Ordering::Acquire) {
+                        wake.set();
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let why = format!("cannot receive audio: {error}");
+                    failure.set(why.clone());
+                    stop.set();
+                    return Err(why);
+                }
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_worker() -> thread::JoinHandle<Result<(), String>> {
+        thread::spawn(|| Ok(()))
+    }
+
+    #[test]
+    fn a_clean_stop_is_not_an_error() {
+        let failure = Failure::default();
+        assert!(finish_workers(ok_worker(), ok_worker(), &failure).is_ok());
+    }
+
+    #[test]
+    fn a_panicking_network_thread_is_an_error() {
+        let failure = Failure::default();
+        let udp = thread::spawn(|| -> Result<(), String> { panic!("network exploded") });
+        let why = finish_workers(udp, ok_worker(), &failure).unwrap_err();
+        assert!(why.contains("network thread panicked"), "{why}");
+        assert!(why.contains("network exploded"), "{why}");
+    }
+
+    #[test]
+    fn a_panicking_audio_thread_is_an_error() {
+        let failure = Failure::default();
+        let render = thread::spawn(|| -> Result<(), String> { panic!("audio exploded") });
+        let why = finish_workers(ok_worker(), render, &failure).unwrap_err();
+        assert!(why.contains("audio thread panicked"), "{why}");
+        assert!(why.contains("audio exploded"), "{why}");
+    }
+
+    #[test]
+    fn a_worker_error_is_an_error_even_without_a_failure_slot() {
+        let failure = Failure::default();
+        let udp = thread::spawn(|| Err("socket broke".to_owned()));
+        let why = finish_workers(udp, ok_worker(), &failure).unwrap_err();
+        assert_eq!(why, "socket broke");
+    }
+
+    #[test]
+    fn a_volume_ramp_is_continuous_and_ends_at_the_target() {
+        let mut out = vec![0.5f32; 2 * 480];
+        ramp_gain(&mut out, 480, 0.0, 1.0);
+        assert!((out[0] - 0.5 / 480.0).abs() < 1e-6, "{}", out[0]);
+        assert!((out[2 * 479] - 0.5).abs() < 1e-6, "{}", out[2 * 479]);
+        let mut last = 0.0;
+        for frame in out.as_chunks::<2>().0 {
+            assert!(frame[0] >= last - 1e-6);
+            last = frame[0];
+        }
+    }
+
+    #[test]
+    fn a_volume_ramp_can_go_to_silence() {
+        let mut out = vec![1.0f32; 2 * 480];
+        ramp_gain(&mut out, 480, 1.0, 0.0);
+        assert_eq!(out[0], 1.0 - 1.0 / 480.0);
+        assert_eq!(out[2 * 479], 0.0);
+    }
+
+    #[test]
+    fn a_recorded_business_error_wins_over_a_panic() {
+        let failure = Failure::default();
+        let slot = failure.clone();
+        let render = thread::spawn(move || {
+            slot.set("the playback device failed".to_owned());
+            Err("the playback device failed".to_owned())
+        });
+        let udp = thread::spawn(|| -> Result<(), String> { panic!("network exploded") });
+        let why = finish_workers(udp, render, &failure).unwrap_err();
+        assert_eq!(why, "the playback device failed");
     }
 }
