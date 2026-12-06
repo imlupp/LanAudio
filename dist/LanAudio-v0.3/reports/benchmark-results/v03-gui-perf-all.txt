@@ -1,0 +1,30 @@
+
+Label                                   Seconds CpuCore CpuMachine WorkingSetMB PrivateMB Threads Handles
+-----                                   ------- ------- ---------- ------------ --------- ------- -------
+V0.3 tray, window visible, receiving         30    1.51     0.0944           18         3      10     268
+V0.3 tray, window hidden, receiving          30    0.99     0.0618           18       2.9       9     267
+V0.3 tray, receiver listening, no audio      30   0.312     0.0195           18         3      10     267
+V0.3 tray, stopped                           30   0.208      0.013         17.9       2.8       7     239
+V0.3 tray, sender, sending                   30   0.521     0.0325           18       2.9       9     262
+
+
+
+Label                                   Seconds CpuCore CpuMachine WorkingSetMB PrivateMB Threads Handles
+-----                                   ------- ------- ---------- ------------ --------- ------- -------
+V0.3 tray, window visible, receiving         30   1.146     0.0716           18         3      11     268
+V0.3 tray, window hidden, receiving          30   0.469     0.0293           18         3      10     267
+V0.3 tray, receiver listening, no audio      30   0.417      0.026           18         3      10     267
+V0.3 tray, stopped                           30   0.416      0.026         17.8       2.8       7     239
+V0.3 tray, sender, sending                   30   0.521     0.0325           18       2.9       8     260
+
+
+
+Label                                   Seconds CpuCore CpuMachine WorkingSetMB PrivateMB Threads Handles
+-----                                   ------- ------- ---------- ------------ --------- ------- -------
+V0.3 tray, window visible, receiving         30    1.25     0.0781         20.3       3.2      12     293
+V0.3 tray, window hidden, receiving          30   0.885     0.0553         20.2       3.1       9     292
+V0.3 tray, receiver listening, no audio      30   0.156     0.0098         20.3       3.2       9     292
+V0.3 tray, stopped                           30       0          0         20.1       2.8       6     264
+V0.3 tray, sender, sending                   30   0.521     0.0325         20.3       3.1       8     287
+
+

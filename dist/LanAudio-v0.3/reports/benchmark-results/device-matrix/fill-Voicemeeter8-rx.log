@@ -1,0 +1,15 @@
+listening on port 47162
+playing on "Voicemeeter Input (VB-Audio Voicemeeter VAIO)" (48000 Hz, 8 ch, float32, 22 ms buffer, 480 frames per period)
+[   1.0 s] buffer   0 ms | ratio +0 ppm |   11 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 0.0 s | cpu 0.00% of one core (0.000% of machine) | ws 11.5 MB | private 2.1 MB
+the stream is playing
+[   2.0 s] buffer  26 ms | ratio -10000 ppm |  199 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 1.0 s | cpu 3.12% of one core (0.195% of machine) | ws 11.6 MB | private 2.2 MB
+[   3.0 s] buffer  46 ms | ratio -10000 ppm |  201 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 2.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[   4.0 s] buffer  50 ms | ratio -7292 ppm |  200 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 3.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[   5.0 s] buffer  61 ms | ratio -3747 ppm |  200 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 4.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[   6.1 s] buffer  58 ms | ratio -1206 ppm |  200 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 5.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[   7.1 s] buffer  59 ms | ratio -225 ppm |  200 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 6.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[   8.1 s] buffer  63 ms | ratio +853 ppm |  199 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 7.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[   9.1 s] buffer  63 ms | ratio +579 ppm |  200 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 8.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[  10.1 s] buffer  57 ms | ratio +759 ppm |  201 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 9.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
+[  11.1 s] buffer  61 ms | ratio +640 ppm |  199 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 10.1 s | cpu 3.10% of one core (0.194% of machine) | ws 11.6 MB | private 2.2 MB
+[  12.1 s] buffer  56 ms | ratio +886 ppm |  200 pkt/s | lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 | played 11.1 s | cpu 0.00% of one core (0.000% of machine) | ws 11.6 MB | private 2.2 MB
