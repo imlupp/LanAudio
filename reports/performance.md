@@ -6,7 +6,7 @@
 
 ### V0.3.1 对照表
 
-30 秒采样；CPU 是 `TotalProcessorTime` 前后差 ÷ 墙钟；整机按 16 逻辑处理器换算；V0.2 对照用 `dist/LanAudio-v0.2/LanAudio.exe`，同一台机器、同一 tone、同一 60 ms 缓冲。
+30 秒采样；CPU 是 `TotalProcessorTime` 前后差 ÷ 墙钟；整机按 16 逻辑处理器换算；V0.2 对照用 `v0.2.0` tag 的 Release 构建，同一台机器、同一 tone、同一 60 ms 缓冲。
 
 | 指标 | V0.2 CLI 接收 | V0.3 托盘，窗口隐藏 | V0.3 托盘，窗口显示 |
 | --- | ---: | ---: | ---: |

@@ -1,79 +1,103 @@
-# LanAudio V0.3
+# LanAudio
 
-把一台 Windows 电脑正在播放的声音，通过局域网送到另一台 Windows 电脑，和那台电脑自己的声音（游戏）一起从同一副耳机出来。
+> Ultra-lightweight Windows LAN audio streaming: WASAPI loopback → UDP → WASAPI shared mode.
 
-V0.3 有两个入口，共享同一套音频代码：`LanAudio.exe` 是原有 CLI，`LanAudioTray.exe` 是 Win32 托盘 + 原生设置窗口。不需要安装、不需要驱动、不需要虚拟声卡、不写注册表、不改系统设置。
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4)
+![Rust](https://img.shields.io/badge/rust-1.100%2B-dea584)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-- 发送端（比如放网页直播的电脑）：WASAPI Loopback 采集**默认播放设备**正在放的声音。
-- 接收端（打游戏的电脑）：把收到的声音在**自己的音频会话**里播放，和游戏声音由同一块声卡混合。
+把一台 Windows 电脑正在播放的声音，通过局域网实时送到另一台 Windows 电脑，和那台电脑自己的游戏/语音声音从同一副耳机出来。
 
-发送端本机的声音照常从音箱/耳机出来，采集是旁路，不影响原来的播放。
+LanAudio 使用 **WASAPI Loopback** 采集、**UDP 单播**传输、**WASAPI 共享模式**播放。不需要虚拟声卡、驱动、服务或安装程序；不写注册表，不改系统默认设备，也不改系统音量。
 
-V0.2 的重点是把长期运行最要紧的几件事做稳：旧音频流不能抢回播放、发送端跟随 Windows 默认播放设备、接收端设备消失后能自己回来、WASAPI 播放缓冲按真实可写空间填、IPv4 地址解析不再静默选错地址族、统计不再重复计数。
+- **发送端**（例如放直播/视频的电脑）：采集默认播放设备的 loopback，原声音仍从本机音箱/耳机正常播放。
+- **接收端**（例如游戏电脑）：在 LanAudio 自己的音频会话里播放，和游戏声音由同一块声卡混合。
+- 适合**同一局域网、低延迟、双机**场景；不是公网串流、远程桌面或音乐分发系统。
 
-V0.3 增加：托盘常驻、双击/左键打开设置、右键原生菜单、接收/发送模式切换、设备与端口配置、运行时音量与静音、可选 `config.ini`。同时修复三个审阅问题：新流初始包大量丢失后无法接管、候选流重复包错误计数、工作线程 panic 被主线程吞掉。音频热路径仍然是 V0.2 的事件驱动 WASAPI + 有界 Jitter Buffer，没有引入 UI 线程参与采样。
-
----
-
-## 快速开始（托盘版）
-
-1. 把 `LanAudioTray.exe` 复制到两台机器（单文件，不需要 DLL 或安装程序）。
-2. 在游戏电脑双击 `LanAudioTray.exe`，设置窗口打开。
-3. 选择“接收声音”，确认监听端口 `47120`，播放设备保持“系统默认播放设备”，点“启动接收”。
-4. 在直播电脑双击 `LanAudioTray.exe`，选择“发送声音”，填游戏电脑的 IPv4 地址，点“启动发送”。
-5. 关闭设置窗口只是隐藏到托盘；右键托盘图标可以打开设置、启动/停止、静音或退出。
-
-音量滑块只改 LanAudio 自己的音频会话，不改 Windows 系统主音量，也不改游戏音量。静音会保留原音量，取消静音后恢复。
-
-## 快速开始（CLI）
-
-1. 把 `LanAudio.exe` 复制到两台机器（单文件，不需要任何 DLL 或安装程序）。
-2. 先开接收端（游戏电脑）：
-
-   ```
-   LanAudio.exe receive --port 47120
-   ```
-
-3. 再开发送端（直播电脑），把 `192.168.1.100` 换成接收端的局域网 IP：
-
-   ```
-   LanAudio.exe send --to 192.168.1.100:47120
-   ```
-
-4. 接收端会先攒够 60 ms 的音频再开始播放（这段时间用于吸收网络抖动），屏幕上会打印 `the stream is playing`。
-
-不知道接收端 IP，可以在接收端机器上 `ipconfig` 看 IPv4 地址；两台机器要在同一网段。
+> 当前版本：**V0.3**。两个入口共享同一套音频代码：`LanAudio.exe`（CLI）和 `LanAudioTray.exe`（Win32 托盘 + 原生设置窗口）。
 
 ---
 
-## 桌面版（V0.3）
+## 界面
 
-- **入口**：`LanAudioTray.exe` 使用 Windows 子系统，双击不弹黑框；`LanAudio.exe` 保持控制台子系统，CLI、重定向、退出码和原有测试不变。两者链接同一个 `lanaudio` library，托盘运行时不会启动 CLI 子进程。
-- **托盘**：左键/双击打开设置；右键菜单显示当前状态、打开设置、启动/停止、静音（接收模式）、退出。关闭设置窗口只隐藏；点“退出”才结束进程并释放音频、Socket 和托盘图标。Explorer 重启时响应 `TaskbarCreated` 重新添加图标。
-- **设置窗口**：原生 Win32 控件（Edit、ComboBox、Button、Trackbar），没有 WebView、Electron、Tauri、GPU 动画或 60 FPS 重绘。窗口隐藏时停止 1 秒 UI 定时器。
-- **运行时音量**：滑块 0–100%，对应增益 0.0–1.0；音频线程每块读取 `AtomicU32` 增益和 `AtomicBool` 静音，10 ms 线性斜坡，不重建 WASAPI，不重置 Jitter Buffer。CLI 仍保留 0–2.0 增益。
-- **配置**：程序目录 `config.ini`，只在点“保存设置”时写入。临时文件 + `MoveFileExW` 替换，避免半截文件；没有配置文件时用内置默认值；配置损坏时在状态栏给出明确提示并允许继续使用默认值；程序目录只读时仍可运行，只是保存会报错。不写注册表、AppData 或 ProgramData。
-- **状态**：区分未启动、正在启动、正在监听、正在接收、正在发送、暂无音频、正在停止、错误。UDP 没有握手，所以“已发送”不等于“对端已连接”；状态只基于实际收到的包/播放计数。
+| 接收设置 | 发送设置 |
+| --- | --- |
+| ![接收设置](reports/screenshots/receiver.png) | ![发送设置](reports/screenshots/sender.png) |
 
-真实运行截图：
+| 托盘菜单 | 音量与静音 |
+| --- | --- |
+| ![托盘菜单](reports/screenshots/tray-menu.png) | ![音量与静音](reports/screenshots/volume-muted.png) |
 
-![Receiver](reports/screenshots/receiver.png)
-
-![Sender](reports/screenshots/sender.png)
-
-![Tray menu](reports/screenshots/tray-menu.png)
-
-![Muted volume](reports/screenshots/volume-muted.png)
-
-### 为什么是两个 EXE
-
-Rust 的 `windows_subsystem = "windows"` 是 crate/bin 级属性。把它加在现有 `LanAudio.exe` 上会让 CLI 失去控制台输出和重定向；用 `AttachConsole` 动态附加又会引入控制台生命周期和退出码问题。两个入口共享同一个 library，代码量增加很小，CLI 行为完全不变，因此选择双 EXE，而不是在一个入口里做复杂的控制台附加/释放。
+界面是原生 Win32 控件：没有 Electron、Tauri、WebView、Chromium、GPU 动画或持续重绘。窗口隐藏后停止 UI 定时器，音频线程不访问窗口。
 
 ---
 
-## 命令
+## 特性
 
+- **低延迟**：5 ms 一个音频包，240 帧/包，992 字节 UDP 数据报，不超过常见以太网 MTU。
+- **事件驱动**：采集、UDP 接收、播放都使用 Windows 事件，不做忙轮询。
+- **自适应抖动缓冲**：固定大小环形缓冲 + PI 时钟控制器 + 64-tap/64-phase Kaiser sinc 重采样，长时间运行不会周期性丢样本或补样本。
+- **设备跟随**：默认播放设备变化、设备失效、混音格式变化时自动重建；指定设备时只等待该设备恢复。
+- **运行时音量**：接收端可在播放中调整 0–100% 或静音，使用原子增益 + 10 ms 线性斜坡，不重建 WASAPI、不重置 Jitter Buffer。
+- **流接管**：发送端重启、换设备、静音后恢复产生新流时，旧流的延迟包不会把播放抢回去。
+- **轻量**：Release 单文件约 600–670 KB；托盘接收端窗口隐藏时约 18–20 MB Working Set，实测整机 CPU 约 0.02–0.09%。
+- **便携**：配置只在程序目录生成 `config.ini`，不写注册表、AppData、ProgramData，不需要管理员权限。
+
+---
+
+## 下载
+
+从仓库的 [Releases](../../releases/latest) 页面下载最新发布包，例如 `LanAudio-v0.3.zip`。
+
+包内有两个可执行文件：
+
+| 文件 | 用途 |
+| --- | --- |
+| `LanAudioTray.exe` | 托盘 + 设置窗口，适合日常使用；双击不弹黑框 |
+| `LanAudio.exe` | CLI，适合脚本、排障、无桌面环境或自动化测试 |
+
+要求：**Windows 10/11 x64**。使用静态 C 运行库，不需要安装 VC++ Redistributable，也不需要任何第三方 DLL。
+
+发布包不包含在 Git 仓库中；`dist/` 已加入 `.gitignore`，构建产物请通过 GitHub Releases 分发。
+
+---
+
+## 快速开始
+
+### 托盘版（推荐）
+
+1. 在**游戏电脑**双击 `LanAudioTray.exe`。
+2. 选择“接收声音”，确认监听端口 `47120`，播放设备保持“系统默认播放设备”，点“启动接收”。
+3. 在**直播电脑**双击 `LanAudioTray.exe`，选择“发送声音”，填游戏电脑的局域网 IPv4 地址，点“启动发送”。
+4. 接收端状态变为“正在接收音频”后，声音会和游戏声音混合播放。
+
+关闭设置窗口只是隐藏到托盘。右键托盘图标可以打开设置、启动/停止、静音或退出；点“退出”才会结束进程并释放音频设备、Socket 和托盘图标。
+
+音量滑块只改 LanAudio 自己的音频会话，不改 Windows 系统音量，也不改游戏音量。静音会保留原音量，取消静音后恢复。
+
+### CLI
+
+接收端（游戏电脑）：
+
+```powershell
+LanAudio.exe receive --port 47120
 ```
+
+发送端（直播电脑），把 `192.168.1.100` 换成接收端的局域网 IP：
+
+```powershell
+LanAudio.exe send --to 192.168.1.100:47120
+```
+
+接收端会先攒够 60 ms 音频再开始播放，用于吸收网络抖动。
+
+不知道接收端 IP，可以在接收端运行 `ipconfig` 查看 IPv4 地址；两台机器需要在同一网段。
+
+---
+
+## CLI 参考
+
+```text
 LanAudio.exe devices
 LanAudio.exe send --to <host>[:port] [--device <名称或ID>] [--tone <Hz>] [--stats]
 LanAudio.exe receive [--port <端口>] [--device <名称或ID>] [--volume <增益>]
@@ -82,94 +106,105 @@ LanAudio.exe --help
 LanAudio.exe --version
 ```
 
-### send（发送端）
+### `send`
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--to <host>[:port]` | 必填 | 接收端地址；只写 IP 时端口用 47120。只支持 IPv4；IPv6 会给出明确错误 |
-| `--device <名称或ID>` | 默认播放设备 | 采集**这个播放设备**正在放的声音（loopback）。指定后不再跟随系统默认设备 |
+| `--to <host>[:port]` | 必填 | 接收端地址；只写 IP 时端口为 `47120`。只支持 IPv4 |
+| `--device <名称或ID>` | 默认播放设备 | 采集这个播放设备的 loopback；指定后不再跟随系统默认设备 |
 | `--tone <Hz>` | 无 | 不采集声卡，直接发正弦测试音（1–20000 Hz），用于验证网络和接收端 |
 | `--stats` | 关 | 每秒打印一行统计 |
 
-不指定 `--device` 时，发送端通过 `IMMNotificationClient` 监听默认播放设备变化。Windows 默认设备从扬声器切到蓝牙耳机、USB 耳机时，发送端会自动重建 loopback 流，并换一个新的 stream id 通知接收端。设备暂时消失时会等待恢复，不会忙轮询。
+不指定 `--device` 时，发送端会监听默认播放设备变化；从扬声器切到蓝牙/USB 耳机时自动重建 loopback，并生成新的 stream id。
 
-### receive（接收端）
+### `receive`
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--port <端口>` | 47120 | 监听端口 |
-| `--device <名称或ID>` | 默认播放设备 | 在哪个设备上播放。指定设备暂时消失时会等待它回来；默认模式跟随系统默认设备 |
-| `--volume <增益>` | 1.0 | 0–2.0，只作用于本程序自己的音频会话，**不改系统音量** |
-| `--buffer-ms <毫秒>` | 60 | 抖动缓冲目标，20–150；网络抖动大时建议 ≥40 |
-| `--from <IP>` | 不限 | 只接受这个 IPv4 地址发来的包；IPv6 会给出明确错误 |
+| `--port <端口>` | `47120` | 监听端口 |
+| `--device <名称或ID>` | 默认播放设备 | 在哪个设备上播放；指定设备消失时会等待恢复 |
+| `--volume <增益>` | `1.0` | 0–2.0，只作用于 LanAudio 的音频会话 |
+| `--buffer-ms <毫秒>` | `60` | 抖动缓冲目标，20–150；Wi-Fi 或网络抖动大时建议 ≥40 |
+| `--from <IP>` | 不限 | 只接受这个 IPv4 地址发来的包；不是身份认证 |
 | `--stats` | 关 | 每秒打印一行统计 |
 
-### devices
+### `devices`
 
-列出所有播放设备，带 `*` 的是当前默认设备。每条给出友好名、设备 ID、混音格式和状态。名称含中文或特殊字符时，建议复制 ID 用于 `--device`。
-
-```
-  "扬声器 (Realtek(R) Audio)"
-    id {0.0.0.00000000}.{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
-    Float 32/32 bit, 2 channels, 48000 Hz, mask 0x3  [Active]
-```
-
-`--device` 接受 ID（唯一），或名称的一部分（大小写不敏感）；如果匹配到多个设备会报错并列出候选。
+列出所有播放设备，带 `*` 的是当前默认设备。每条给出友好名、设备 ID、混音格式和状态。`--device` 接受设备 ID（唯一）或名称的一部分（大小写不敏感）；匹配到多个设备时会报错并列出候选。
 
 ### Ctrl+C
 
-任意一端按 Ctrl+C：停止收发、关闭音频设备、关闭 socket，退出码 0。没有后台进程残留。
+任意一端按 Ctrl+C：停止收发、关闭音频设备、关闭 Socket，退出码 0，没有后台进程残留。
 
 ---
 
-## 流接管：旧流不能抢回新流
+## 配置
 
-这是 V0.2/V0.3 修的最重要的正确性问题。
+托盘版使用程序目录的 `config.ini`。**只有点击“保存设置”时才写入**；没有配置文件时使用内置默认值。
 
-发送端每次重启、静音后恢复、切换设备，都会生成新的随机 `stream_id`，序号和帧位置从 0 重新开始。接收端不能简单地把“收到不同 stream_id”当成“立刻切换”，否则：
+```ini
+# LanAudio settings. Written only when Save is pressed.
+role=receive
+receiver.port=47120
+receiver.device=
+receiver.buffer_ms=60
+receiver.volume=0.500
+receiver.muted=false
+sender.host=
+sender.port=47120
+sender.device=
+```
 
-1. 发送端新流 B 开始，接收端切到 B；
-2. 网络中延迟的旧流 A 数据包到达，接收端又切回 A；
-3. B 的后续包再次触发切换，缓冲区反复重置，声音断续。
-
-V0.3 的规则：
-
-- 当前流自己（相同 `stream_id` + 相同源地址）的乱序包、重复包、序号回绕，只走 `SeqTracker`，不会切换流。
-- 同一发送源的新流必须贡献至少 3 个**不同**且序号推进的包，并且当前流已经安静至少 30 ms，才允许接管。
-- 候选流用 `SeqTracker` 去重：同一个包重复三次只算一个；10、10、11、12 和 10、12、11 都能正确计数；候选 2 秒没有新包就重新开始。
-- 不再要求新流从 seq≤64 开始。发送端重启后接收端前 1 秒、200 个甚至 1000 个包没收到，只要之后连续收到 3 个推进的包，仍能接管。
-- 不同源地址的新流必须等当前流安静至少 750 ms；切换后还有 1.5 s 的“防抢占保持”，避免两个发送端交替控制接收端。
-- 被替换的流 id 会进入一个固定 16 项的“已退休”表，旧流的延迟包到达时直接丢弃并计入 `old`，不会重置播放。
-- `--from` 指定的来源仍然在上层严格过滤；IPv4 以外直接拒绝。
-
-**不可消除的歧义**：如果某个旧流已经被挤出 16 项退休表，它延迟的连续数据包又恰好在当前流安静超过 30 ms 时到达，仅靠 UDP 头里的 `stream_id`、序号、帧位置和到达时间，无法与“从中途开始接收的新流”区分。V0.3 用固定退休表、30 ms 安静、3 个不同推进包和异源保持期把窗口压到很小；要绝对区分，需要在协议里增加会话开始时间/控制包，属于后续协议版本的工作。
-
-所有这些状态都在 `Writer` 里，固定大小、无堆分配、无锁。每个包只增加少量原子计数和几次整数比较。
+- `receiver.device` / `sender.device` 留空表示“系统默认播放设备”。
+- 配置损坏时会在状态栏提示具体行号并回退到默认值，程序仍可运行。
+- 写入使用临时文件 + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，避免半截文件。
+- 程序目录只读时仍可运行，但保存会报错；不会改写到注册表或 AppData。
+- 不预置 `config.ini`，首次保存时生成。
 
 ---
 
-## 统计
+## 从源码构建
 
-`--stats` 默认关闭。打开后每秒打印一行，字段含义：
+要求：
 
+- Windows 10/11 x64
+- Rust stable（测试版本 1.100.1）
+- MSVC toolchain（`x86_64-pc-windows-msvc`）
+
+```powershell
+cargo build --release --bins
 ```
-buffer 60 ms | ratio +123 ppm | 200 pkt/s 198400 B/s |
-lost 0 ms | late 0 | dup 0 | old 0 | ign 0 | full 0 | under 0 | resync 0 |
-played 60.0 s | wake 295/s |
-cpu 0.73% of one core (0.046% of machine) | ws 11.6 MB | private 2.1 MB
+
+产物：
+
+```text
+target\release\LanAudio.exe
+target\release\LanAudioTray.exe
 ```
 
-- `pkt/s`：有效 LanAudio 数据报的速率。
-- `B/s`：有效数据报的完整字节数速率，包含 32 字节包头。**`rx_bytes` 只在一个地方累加**：接收线程收到并通过解码后，按 `recv_from` 返回的 `len` 加一次。抖动缓冲的 `Writer` 不再加字节，避免重复计数。
-- `lost`：时间线已经越过、但从未到达的帧，按毫秒显示。
-- `late` / `dup` / `old` / `ign` / `full`：已经播放过、重复、旧流、非当前源/候选流、缓冲窗口外的包。
-- `under`：缓冲在流中间耗尽。`resync`：缓冲超过目标 + 200 ms 后一次性追平。
-- `played`：真正从缓冲里播放出去的音频时间，不含静音和欠载淡出。
-- `wake/s`：应用层事件唤醒次数，不是 Windows 的上下文切换总数。播放时约 200 次/秒来自 UDP、约 95 次/秒来自音频设备；空闲时事件唤醒为 0，主线程只有 5 秒一次的后备检查。
-- `cpu` 同时给出**单核等效**和**整机逻辑处理器归一化**两个值。前者是进程 CPU 时间 ÷ 墙钟时间，后者再除以逻辑处理器数；任务管理器显示的是后者。
-- `ws` 是 Working Set，`private` 是 Private Bytes（`PROCESS_MEMORY_COUNTERS.PagefileUsage`）。
+说明：
 
-统计只读原子变量、CPU 时间和内存计数，不参与播放决策。
+- Release 配置为 `lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`。
+- `.cargo/config.toml` 使用 `+crt-static`，所以不需要 VC++ 运行库。
+- 依赖：`wasapi 0.28`（MIT）、`windows 0.62`（MIT OR Apache-2.0）。
+- `dist/` 已被 `.gitignore` 忽略；发布包请上传到 GitHub Releases，不要提交二进制到仓库。
+
+### 测试
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release --bins
+```
+
+长时漂移测试默认被忽略，可显式运行：
+
+```powershell
+cargo test --release --lib two_hours_at_every_clock_offset_stays_stable -- --ignored --nocapture
+```
+
+测试覆盖：协议编解码、抖动缓冲/流接管、PI 时钟控制、重采样、WASAPI 格式转换、接收/发送线程 panic 传播、GUI 配置、CLI 解析、真实 UDP 回环和 Ctrl+C。详细记录见 [TESTING.md](TESTING.md)。
 
 ---
 
@@ -177,16 +212,15 @@ cpu 0.73% of one core (0.046% of machine) | ws 11.6 MB | private 2.1 MB
 
 ### 发送端
 
-- 用 WASAPI 共享模式打开默认播放设备的 loopback（`AUDCLNT_STREAMFLAGS_LOOPBACK`），**事件驱动**，不轮询。
-- 任意混音格式都能读：Float32 / Int16 / Int24 / Int32 / Int8，1–32 声道，8–384 kHz；按声道掩码下混成立体声（LFE 丢弃，环绕按 √½ 折叠，归一化避免削波），再重采样到 48 kHz，转成 16 bit。
-- 每 5 ms 一包：240 帧 = 960 字节负载，加上 32 字节包头共 992 字节，不超过以太网 MTU，不会被分片。
-- 静音门：连续 200 ms 没有非零样本就停发（不发空包、不占 CPU、不占带宽）；声音回来后重新开始，并换一个新的 stream id，接收端因此重新预缓冲一次。
-- 默认设备变化、设备失效、格式变化：通过 `DeviceEventCallbacks` 唤醒采集线程，重新打开；打不开时每秒检查一次（日志每 10 秒一次），设备事件会立即唤醒等待。显式 `--device` 只检查该设备是否仍然存在/有效，不跟随默认设备。
-- 发送失败分两类：`WouldBlock` 计为 `dropped`（正常丢晚包），其他错误计为 `errors` 并最多每 10 秒打印一次；不会因为网络暂时不可达刷屏。
+- 用 WASAPI 共享模式打开默认播放设备的 loopback（`AUDCLNT_STREAMFLAGS_LOOPBACK`），事件驱动读取。
+- 支持 Float32 / Int16 / Int24 / Int32 / Int8，1–32 声道，8–384 kHz；按声道掩码下混为立体声，再重采样到 48 kHz，转成 16-bit。
+- 每 5 ms 一包：240 帧 = 960 字节负载，加 32 字节包头共 992 字节。
+- 连续 200 ms 没有非零样本时停发（静音门）；声音回来后重新开始，并生成新的 stream id，让接收端重新预缓冲。
+- 默认设备变化、设备失效、格式变化通过 `DeviceEventCallbacks` 唤醒采集线程；显式 `--device` 不跟随默认设备。
 
 ### 协议（UDP 单播，小端）
 
-```
+```text
 偏移  长度  字段
    0     4  magic "LANA"
    4     1  协议版本 (1)
@@ -202,101 +236,123 @@ cpu 0.73% of one core (0.046% of machine) | ws 11.6 MB | private 2.1 MB
   32   ...  交织立体声帧，每帧 4 字节
 ```
 
-接收端校验：长度、magic、版本、保留位、采样率/声道/格式、CRC、帧数是否与负载长度一致；不合格的包直接丢弃并计数。UDP 接收缓冲区固定为 `MAX_DATAGRAM_LEN + 1`，超长数据报被 `recv_from` 截断后按长度不符拒绝，不会产生无界分配。
+接收端校验长度、magic、版本、保留位、采样率/声道/格式、CRC、帧数与负载长度；不合格的包丢弃并计数。UDP 接收缓冲区固定为 `MAX_DATAGRAM_LEN + 1`，超长数据报不会造成无界分配。
 
 ### 接收端
 
-- UDP 用 `WSAEventSelect` 事件驱动：一次唤醒把 socket 里已到的包全部取走，不是一包一次唤醒。
-- 有界环形缓冲（`--buffer-ms` 决定目标深度，另加 500 ms 余量），所有缓冲区在启动时分配好，热路径里没有堆分配、没有锁、没有日志、没有多余拷贝。
-- 播放也用 WASAPI 共享模式、事件驱动。优先用**设备自己的混音格式**（float32 / int16 / int32，≤8 声道），这样 audiodg 不需要做格式转换；设备格式读不了时退回 48 kHz float32 立体声 + 自动转换。
-- 播放线程只在设备要数据时被唤醒；没有数据 1 秒后 `stop_stream` 并 `reset_stream` 释放设备缓冲，但**不销毁设备对象**；来包立刻唤醒并重新启动。空闲时不重新打开/关闭设备。
-- 设备变化通过 `DeviceEventCallbacks` 唤醒。默认模式比较当前默认设备 id；指定模式比较设备 id + `Active` 状态；两种模式都比较混音格式。只有真的不匹配才重建，避免无关通知导致频繁重建。
-- 设备重建时先 `stop` + `reset` 旧流、暂停播放器、重置重采样器，再按新设备的真实采样率/声道/格式重新分配输出 scratch。旧设备残留的声音不会被播到新设备。
-- 设备暂时消失时不会退出：等待设备事件或每秒检查一次，日志每 10 秒一次；设备回来后自动继续。首次启动时明显错误的 `--device` 名称仍然立即报错。
+- UDP 用 `WSAEventSelect` 事件驱动：一次唤醒取走 socket 中已到的所有包。
+- 有界环形缓冲，启动时按 `--buffer-ms` 分配好；热路径没有堆分配、锁、日志或多余拷贝。
+- 播放用 WASAPI 共享模式，优先使用设备自己的混音格式；设备格式不可用时退回 48 kHz float32 立体声。
+- 没有数据 1 秒后停止并重置 stream 释放设备缓冲，但**不销毁设备对象**；来包立刻唤醒并重新启动。
+- 设备变化通过 `DeviceEventCallbacks` 唤醒；只有设备 id、状态或混音格式真的不匹配时才重建。
+- 设备重建时先停止/重置旧流、暂停播放器、重置重采样器，再按新设备格式重新分配输出 scratch，旧声音不会播到新设备。
 
-### WASAPI 播放缓冲填充
+### 流接管：旧流不能抢回新流
 
-V0.1 每次事件只写 `min(可写空间, period)` 帧。事件只保证“至少有一个周期可写”，并不保证“只有一周期可写”；如果播放线程被调度延迟，`GetCurrentPadding()` 会显示多个周期的空间，只写一个周期会让设备继续欠载。
+发送端每次重启、换设备、静音后恢复都会生成新的随机 `stream_id`，序号和帧位置从 0 重新开始。接收端不能简单地把“不同 stream_id”当成“立刻切换”，否则旧流延迟包会和新流反复抢占，缓冲区不断重置。
 
-V0.2 的规则：
+V0.3 的规则：
 
-- 启动前只预填 **一个 device period**。预填整个设备缓冲只会增加延迟，不会提高抗欠载能力。
-- 每次设备事件后按 `GetCurrentPadding()` 算出的**真实可写空间**写满，按 `MAX_BLOCK`（480 帧）分块；不会越界，不会在热路径分配。
-- 设备事件异常时最多等到 `LOOK_MS`（1 秒）就重新检查，不会无限循环。
-- 设备缓冲本身是上限，没有人为增加额外缓冲。
+- 当前流自己的乱序包、重复包、序号回绕只交给 `SeqTracker`，不切换流。
+- 同源新流必须贡献 **3 个不同且序号推进的包**，并且当前流已经安静至少 30 ms，才允许接管。
+- 候选流用 `SeqTracker` 去重：同一个包重复三次只算一个；小范围乱序仍能推进；候选 2 秒没有新包就重新开始。
+- 不要求新流从 seq≤64 开始。发送端重启后接收端前 1 秒、200 个甚至 1000 个包没收到，只要之后连续收到 3 个推进的包，仍能接管。
+- 不同源地址的新流必须等当前流安静至少 750 ms；切换后还有 1.5 s 防抢占保持。
+- 被替换的 stream id 进入固定 16 项退休表；旧流延迟包直接丢弃，不会重置播放。
 
-本机在 Realtek 48 kHz / 2ch、NoMachine 44.1 kHz / 2ch、Voicemeeter 48 kHz / 8ch、CABLE Input 48 kHz / 2ch 上各跑 12 秒，`under 0 / resync 0`，缓冲深度 52–67 ms（目标 60 ms）。
+**协议歧义**：如果旧流已被挤出 16 项退休表，它的连续延迟包又恰好在当前流安静 30 ms 后到达，仅靠 UDP 头无法与“中途开始的新流”区分。固定退休表、30 ms 安静、3 个不同推进包和异源保持期把窗口压得很小；要绝对区分，需要在协议里增加会话开始时间/控制包。
 
 ### 缓冲与时钟
 
-- 启动时先攒够 `--buffer-ms` 再开始，之后由 PI 控制器把**缓冲深度**稳定在目标值：深度偏低就微调重采样比率让消费慢一点，偏高就快一点，范围 ±1%。
-- 不靠周期性丢样本或补样本，长时间运行不会出现“每 10 秒咔一下”。
-- 缓冲超过目标 + 200 ms（比如网络抖动导致堆积）时一次性追平，避免延迟越积越大。
-- 网络断流：缓冲耗尽后输出淡出到静音（不重复旧音频）；发送端回来后从“当前位置 − 目标深度”重新开始，**不会把旧内容再播一遍**。
-- 采样率不一致（比如接收端设备是 44.1 kHz）时，重采样比率按设备实际采样率换算，缓冲深度仍以 48 kHz 的输入帧计。
-- 重采样仍是 64-tap / 64-phase Kaiser 窗 sinc。V0.2 对“先插值系数再点积”和“先做两行点积再插值”做过对比；后者在同一台机器上反而从约 26.5 ns/输出帧变成约 29.6 ns/输出帧，而且破坏了块长无关的逐位一致性测试，因此**没有采用**，保留原实现。
+- 启动时先攒够 `--buffer-ms` 再播放。
+- PI 控制器把缓冲深度稳定在目标值：偏低时微调重采样比率让消费慢一点，偏高时快一点，范围 ±1%。
+- 不周期性丢样本/补样本，长时间运行不会出现规律性“咔”声。
+- 缓冲超过目标 + 200 ms 时一次性追平，避免延迟越积越大。
+- 网络断流：缓冲耗尽后淡出到静音，不重复旧音频；发送端回来后从“当前位置 − 目标深度”重新开始。
+- 接收设备采样率不是 48 kHz 时，按设备实际采样率换算重采样比率，缓冲深度仍以 48 kHz 输入帧计。
 
 ---
 
-## 资源占用（本机实测）
+## 性能
 
-同一台机器（Ryzen 7 8845H，8 核 16 线程，Windows 11 10.0.26300），接收端与发送端各一个进程，经本机 UDP 回环 + `--tone` 测试音，`--buffer-ms 60`，Release 构建。
+以下为开发机实测，**不是所有机器的保证值**。同一台 Ryzen 7 8845H / Windows 11 / 16 逻辑处理器，接收端音量 0，tone 440 Hz，本机 UDP 回环，30 秒采样：
 
-V0.1 与 V0.2 各跑 5 次 60 秒，尽量交替执行；CPU 是 `TotalProcessorTime` 前后差 ÷ 墙钟时间。
+| 指标 | V0.3 托盘，窗口隐藏 | V0.3 托盘，窗口显示 |
+| --- | ---: | ---: |
+| CPU 单核 | 0.39–0.99% | 1.02–1.51% |
+| CPU 整机 | 0.024–0.062% | 0.064–0.094% |
+| Working Set | 18–20 MB | 18–20 MB |
+| Private Bytes | 3.0–3.1 MB | 3.0–3.2 MB |
+| 线程数 | 9–10 | 10–12 |
+| 句柄数 | 267–292 | 268–293 |
 
-| 指标 | V0.1 | V0.2 | 变化 |
-| --- | --- | --- | --- |
-| Receiver 播放 CPU（单核） | 0.60–0.78%，中位数 0.62% | 0.52–0.83%，中位数 0.73% | +0.11 个百分点，接近计时器噪声 |
-| Receiver 播放 CPU（整机 16 逻辑核） | 0.039% | 0.046% | +0.007 个百分点 |
-| Working Set | 11.6 MB | 11.6 MB | 0 |
-| Private Bytes | 2.1 MB | 2.1 MB | 0 |
-| 线程数 | 8 | 8 | 0 |
-| 线程事件唤醒/秒 | 未插桩，N/A | 288–297（播放），0（空闲） | 新增可观测 |
-| 重采样 | 26.5 ns/输出帧 | 26.5 ns/输出帧 | 不变 |
-| 缓冲欠载（60 s） | 0 | 0 | 0 |
-| 缓冲深度 | 53–67 ms | 52–67 ms | 稳定 |
+- 停止状态 30 秒 CPU 实测 0%；监听无音频约 0.16–0.70% 单核。
+- 窗口显示比隐藏高约 0.4–0.7 个百分点单核，来自 1 Hz 状态刷新和绘制。
+- 设置窗口隐藏/显示 100 次：Working Set 17.8→17.9 MB，句柄 223→223；启动/停止 30 次后稳定在约 20.4 MB / 266 句柄，没有继续线性增长。
+- V0.2 CLI 与 V0.3 CLI 的差异在 15.6 ms 计时器和系统负载噪声内，不能据此声称音频引擎更快或更慢。
 
-空闲待机（接收端启动，无发送端）60 秒：进程 CPU 时间低于 Windows 计时器分辨率（60 秒内 0 tick，<0.026% 单核），Working Set 11.5 MB，Private Bytes 2.1 MB，线程 8。
-
-10 分钟真实墙钟连续播放（`scripts/soak.ps1 -Seconds 600`）：CPU 0.75% 单核（0.0469% 整机），CPU 时间 4.5 s，Working Set 11.8 MB，Private Bytes 2.1 MB，`under 0`、`resync 0`，缓冲 52–62 ms。2 小时墙钟仍未执行，见 `TESTING.md`。
-
-V0.3 托盘接收端 30 秒采样（同一台机器，tone，音量 0）：窗口隐藏约 **0.39–0.99% 单核 / 0.024–0.062% 整机**，Working Set 18–20 MB，Private 3 MB，线程 9–10，句柄约 267；窗口显示约 **1.02–1.51% 单核 / 0.064–0.094% 整机**；停止状态 CPU 实测 **0%**。设置窗口反复隐藏/显示 100 次，Working Set 17.8→17.9 MB，句柄 223→223；启动/停止 30 次后稳定在约 20.4 MB / 266 句柄，没有继续线性增长。详细表格见 `reports/performance.md`。
-
-- CPU 是进程自身处理器时间 ÷ 墙钟时间，不是任务管理器的瞬时值。`--stats` 行里的 `cpu` 同时给出单核和整机两个口径。
-- V0.1/V0.2 的差异在 60 秒、15.6 ms 计时器粒度的测量下接近噪声；V0.2 的绝对占用仍远低于“整机 1%”的目标。
-- 本机回环 + 虚拟声卡只能说明程序自身占用，不能替代真实双机、游戏帧时间和 2 小时墙钟测试。见 `reports/performance.md` 与 `TESTING.md` 的 `NOT TESTED` 清单。
+完整数据、测量方法和限制见 [reports/performance.md](reports/performance.md)；原始输出在 [reports/benchmark-results](reports/benchmark-results)。
 
 ---
 
-## 已知限制
+## 已知限制与安全
 
-- 只支持 Windows x64（Windows 10/11），共享模式；独占模式被别的程序占用时打不开设备，会每秒重试。
-- 只传立体声 PCM；多声道源会被下混，接收端不会还原成多声道。
-- 只做 IPv4 单播；IPv6、NAT 穿透、公网访问、多播、自动发现都不在范围内。
-- 不做音视频同步、不做加密认证：任何能往该端口发包的人都能往你的耳机里插声音，`--from` 可以缓解但不能防伪造。
-- `--buffer-ms 20` 是可行下限，但 10 ms 一个包、加上 Wi-Fi 抖动，很容易欠载；除非网络很干净，建议 40 以上。
-- 发送端在**完全没有声音**时按设计不发包，接收端 1 秒后释放设备；这是正常行为，不是断线。
-- 接收端默认设备切换、发送端默认设备切换已在本机用 COM `IPolicyConfig` 验证；**USB 声卡拔插、指定设备消失后恢复、真实双机、游戏帧时间、2 小时墙钟连续运行**尚未在当前环境完成，见 `TESTING.md`。
+- **只支持 Windows 10/11 x64**，共享模式；独占模式被其他程序占用时无法打开设备。
+- **只传立体声 PCM**；多声道源会下混，接收端不会还原成多声道。
+- **只做 IPv4 单播**；IPv6、NAT 穿透、公网访问、多播、自动发现不在范围内。
+- **没有加密和身份认证**：任何能向该 UDP 端口发包的人都可以向你的耳机注入声音。`--from` 只能限制来源地址，不能防伪造。请只在可信局域网使用，不要把端口暴露到公网。
+- **UDP 没有握手**：发送端显示“正在发送”只表示本机已采集并发出包，不代表接收端已连接或已播放。
+- `--buffer-ms 20` 是可行下限，但 5 ms 一个包加上 Wi-Fi 抖动很容易欠载；除非网络很干净，建议 ≥40。
+- 发送端在完全没有声音时按设计不发包，接收端 1 秒后释放设备；这是正常行为，不是断线。
+- 托盘版按启动时的系统 DPI 缩放；移动到不同 DPI 显示器不会自动重排。
+- 真实双机、USB 声卡拔插、游戏帧时间、2 小时墙钟等未在当前环境验证，详见 [TESTING.md](TESTING.md) 的 `NOT TESTED` 清单。
 
 ---
 
-## 构建
+## 项目结构
 
+```text
+src/
+  audio/        WASAPI 格式转换、重采样
+  buffer/       抖动缓冲、播放、PI 时钟控制
+  network/      UDP 协议、序号跟踪
+  gui/          托盘、设置窗口、配置、会话控制器
+  bin/          LanAudioTray 入口
+  cli.rs        命令行解析
+  receiver.rs   接收端
+  sender.rs     发送端
+  output.rs     WASAPI 播放/设备枚举
+  volume.rs     运行时音量/静音
+  win.rs        Win32 事件、线程、停止信号
+tests/          UDP 回环、Ctrl+C 集成测试
+benches/        重采样基准
+reports/        可靠性、性能、截图和原始测量
+scripts/        性能/长稳测试脚本
 ```
-cargo build --release
-```
-
-产物：`target/release/LanAudio.exe`（单文件，约 560 KB）。
-
-- Rust 1.100.1 stable，`x86_64-pc-windows-msvc`，edition 2024
-- 依赖：`wasapi` 0.28.0（MIT）、`windows` 0.62.2（MIT OR Apache-2.0）
-- Release 配置：`lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`
-- C 运行库静态链接（`.cargo/config.toml` 里的 `+crt-static`），所以 exe 只依赖 Windows 自带的系统 DLL（kernel32、ws2_32、ole32、combase、avrt、psapi 等），不需要 VC++ 运行库，也不需要任何第三方 DLL。
-
-测试与实测记录见 `TESTING.md`、`reports/reliability.md`、`reports/performance.md`。
 
 ---
 
-## 运行时不会做的事
+## 贡献
 
-不写注册表，不写 AppData / ProgramData / 用户目录，不建服务、不装驱动、不加开机启动，不改系统默认设备、不改系统音量、不改任何系统音频设置，不自动改防火墙规则，默认不创建日志文件（统计只打到标准输出）。
+欢迎 issue 和 pull request。提交前请至少运行：
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+涉及音频路径的改动，请说明是否影响延迟、缓冲深度、设备恢复或流接管，并尽量补充回归测试。不要提交 `target/`、`dist/`、`config.ini` 或本机日志；发布包通过 GitHub Releases 分发。
+
+---
+
+## 更多文档
+
+- [TESTING.md](TESTING.md)：自动化测试、手工验证、`NOT TESTED` 清单
+- [CHANGELOG.md](CHANGELOG.md)：版本变更
+- [reports/reliability.md](reports/reliability.md)：流接管、线程错误、设备恢复的可靠性记录
+- [reports/performance.md](reports/performance.md)：CPU、内存、线程、句柄测量方法与原始结果
+
+## License
+
+[MIT](LICENSE)

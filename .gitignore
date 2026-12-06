@@ -1,37 +1,26 @@
+# Build output and local release staging
 /target/
-/src.zip
-/baseline-*.log
-/baseline-*.log.err
-/baseline-*.zip
-/build*.log
-/check*.log
-/clippy*.log
-/capture-smoke*.log
-/final-*.log
-/optimized-bench.log
-/test*.log
-/two-hours*.log
-/v02-*.log
-/v02-*.log.err
-/v03-*.log
-/v03-*.log.err
-/gui-*.log
-/cli-*.log
-/shot-*.log
-/gui-perf*
-/cli-perf*
+/dist/
+
+# Local runtime config and logs
 /config.ini
-/LanAudio.zip
-/perf-*.log
-/perf-*.out
-/perf-*.err
-/perf2-*.out
-/perf2-*.err
-/soak-*.log
-/soak-*.log.err
-/soak-result.txt
+*.log
+*.log.err
 /output.csv
+
+# Test / benchmark scratch files
 /scripts/*.log
 /scripts/*.log.*
 /scripts/*.err
 /reports/benchmark-results/*.tmp
+
+# Local archives
+/LanAudio.zip
+/src.zip
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

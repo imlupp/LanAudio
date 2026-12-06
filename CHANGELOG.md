@@ -110,7 +110,7 @@
 - 版本号 `0.1.0` → `0.2.0`。
 - 新增 `TESTING.md`、`CHANGELOG.md`、`reports/reliability.md`、`reports/performance.md`、`reports/benchmark-results/`。
 - `README.md` 更新 V0.2 行为、统计字段、资源占用和已知限制。
-- 新增 `dist/LanAudio-v0.2/` 绿色交付目录。
+- 新增 V0.2 绿色交付目录（发布包，现由 GitHub Releases 分发）。
 
 ### 兼容性
 
