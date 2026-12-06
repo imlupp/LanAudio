@@ -1,0 +1,8 @@
+# Link the C runtime into the executable.
+#
+# By default an MSVC build imports vcruntime140.dll, which comes from the Visual
+# C++ redistributable and is not part of Windows itself. With the runtime linked
+# in, LanAudio.exe needs nothing but the DLLs Windows ships, which is what a
+# single-file tool should need.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

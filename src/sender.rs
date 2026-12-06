@@ -1,0 +1,501 @@
+//! The sending end: what this machine is playing, in packets, on the wire.
+//!
+//! One thread captures the default playback device in loopback, converts what
+//! it gets into the wire format, cuts it into packets and sends them. It waits
+//! on the device's event and on nothing else, so it wakes once per capture
+//! period and not at all while the machine is silent.
+
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::say;
+use wasapi::{
+    AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle, StreamMode,
+    initialize_mta,
+};
+use windows::Win32::Foundation::HANDLE;
+
+use crate::audio::format::{Converter, Format, output_len};
+use crate::network::protocol::{
+    self, FRAMES_PER_MS, MAX_DATAGRAM_LEN, MAX_PAYLOAD_FRAMES, MAX_PAYLOAD_LEN, PacketHeader,
+};
+use crate::output;
+use crate::stats::{Counters, Reporter, Role};
+use crate::win::{self, MmThread, Stop};
+
+/// The port a receiver listens on unless it was told otherwise.
+pub const DEFAULT_PORT: u16 = 47120;
+
+/// Frames in one packet: 5 ms of the wire format.
+const PACKET_FRAMES: usize = MAX_PAYLOAD_FRAMES;
+const PACKET_SAMPLES: usize = PACKET_FRAMES * 2;
+
+/// The longest a wait may last. With nothing to capture there is nothing to
+/// do, so the thread is asleep for this long at a time and no more.
+const LOOK_MS: u32 = 1_000;
+
+/// How much silence in a row is enough to stop sending. Silence is free to
+/// play, and a megabit of nothing is still nothing worth sending.
+const MUTE_AFTER: Duration = Duration::from_millis(200);
+const MUTE_FRAMES: u64 = 200 * FRAMES_PER_MS;
+
+/// What the sender was asked to do.
+#[derive(Clone)]
+pub struct Options {
+    /// `host:port`, or `host` for the default port.
+    pub to: String,
+    pub device: Option<String>,
+    /// Send a sine wave of this frequency instead of the device's audio.
+    pub tone: Option<f32>,
+    pub stats: bool,
+}
+
+/// Send until the process is stopped.
+pub fn run(options: Options, counters: Arc<Counters>, stop: Arc<Stop>) -> Result<(), String> {
+    let to = resolve(&options.to)?;
+    let socket = UdpSocket::bind(("0.0.0.0", 0))
+        .map_err(|error| format!("cannot open a socket: {error}"))?;
+    // A packet the socket will not take right now is a packet too late: it is
+    // dropped rather than waited for, so the stream never falls behind.
+    socket
+        .set_nonblocking(true)
+        .map_err(|error| format!("cannot make the socket non-blocking: {error}"))?;
+    say!("sending to {to}");
+
+    let worker = {
+        let (tone_hz, device) = (options.tone, options.device.clone());
+        let (counters, stop) = (counters.clone(), stop.clone());
+        thread::Builder::new()
+            .name("capture".to_owned())
+            .spawn(move || match tone_hz {
+                Some(hz) => tone(&socket, to, hz, &counters, &stop),
+                None => capture(&socket, to, device.as_deref(), &counters, &stop),
+            })
+            .map_err(|error| format!("cannot start the capture thread: {error}"))?
+    };
+
+    let mut reporter = Reporter::new(counters, Role::Sender);
+    while !stop.is_stopped() && !worker.is_finished() {
+        if options.stats {
+            reporter.tick();
+        }
+        win::wait_any(&[stop.handle()], LOOK_MS);
+    }
+    stop.set();
+    match worker.join() {
+        Ok(result) => result,
+        Err(_) => Err("the capture thread panicked".to_owned()),
+    }
+}
+
+/// Turn what `--to` says into an address, defaulting the port.
+fn resolve(to: &str) -> Result<SocketAddr, String> {
+    let text = if to.contains(':') {
+        to.to_owned()
+    } else {
+        format!("{to}:{DEFAULT_PORT}")
+    };
+    let mut addresses = text
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot make sense of --to {to:?}: {error}"))?;
+    addresses
+        .next()
+        .ok_or_else(|| format!("--to {to:?} names no address"))
+}
+
+/// An open loopback stream on one playback device.
+struct Source {
+    /// Kept alive for as long as the stream is: it is the stream's owner.
+    _client: AudioClient,
+    capture: AudioCaptureClient,
+    event: Handle,
+    format: Format,
+    converter: Converter,
+    /// The device's own bytes, and the same audio in the wire format.
+    bytes: Vec<u8>,
+    samples: Vec<i16>,
+    name: String,
+}
+
+impl Source {
+    /// Open the named device, or the default one, and listen to what it plays.
+    fn open(wanted: Option<&str>) -> Result<Self, OpenError> {
+        let enumerator =
+            DeviceEnumerator::new().map_err(|error| OpenError::TryAgain(error.to_string()))?;
+        let (device, name) =
+            output::pick(&enumerator, Direction::Render, wanted).map_err(|error| match &error {
+                output::Error::NotFound(_) => OpenError::NoSuchDevice(error.to_string()),
+                _ => OpenError::TryAgain(error.to_string()),
+            })?;
+        let mut client = device
+            .get_iaudioclient()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
+        let mix = client
+            .get_mixformat()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
+        let format = Format::from_mix_format(&mix).map_err(|error| {
+            OpenError::TryAgain(format!(
+                "the device's format is not one I can read: {error}"
+            ))
+        })?;
+
+        // A render device opened for capture is what WASAPI calls loopback:
+        // the audio that device is playing, after the system has mixed it.
+        client
+            .initialize_client(
+                &mix,
+                Direction::Capture,
+                StreamMode::EventsShared {
+                    autoconvert: false,
+                    buffer_duration_hns: 0,
+                },
+                None,
+            )
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
+        let event = client
+            .set_get_eventhandle()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
+        let frames = client
+            .get_buffer_size()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))? as usize;
+        let capture = client
+            .get_audiocaptureclient()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
+
+        // The device never hands over more than its buffer holds, so that is
+        // all the room the conversion needs.
+        let room = frames.max(1);
+        let bytes = vec![0u8; room * format.block_align()];
+        let samples = vec![0i16; output_len(room, format.sample_rate)];
+        let converter = Converter::new(format, room);
+        client
+            .start_stream()
+            .map_err(|error| OpenError::TryAgain(error.to_string()))?;
+
+        Ok(Self {
+            _client: client,
+            capture,
+            event,
+            format,
+            converter,
+            bytes,
+            samples,
+            name,
+        })
+    }
+
+    /// The handle that is set once per capture period.
+    fn event(&self) -> HANDLE {
+        self.event.as_handle()
+    }
+
+    /// Read one packet of the device's audio, if there is one.
+    fn read(&mut self) -> Result<usize, output::Error> {
+        // WASAPI counts this one in frames, not bytes.
+        let Some(frames) = self.capture.get_next_packet_size()? else {
+            return Ok(0);
+        };
+        let frames = frames as usize;
+        if frames == 0 {
+            return Ok(0);
+        }
+        let want = (frames * self.format.block_align()).min(self.bytes.len());
+        let (read, _info) = self.capture.read_from_device(&mut self.bytes[..want])?;
+        Ok(read as usize)
+    }
+
+    /// The audio that was just read, in the wire format.
+    fn convert(&mut self, frames: usize) -> &[i16] {
+        let bytes = frames * self.format.block_align();
+        let Self {
+            converter,
+            bytes: raw,
+            samples,
+            ..
+        } = self;
+        let written = converter.convert(&raw[..bytes], samples);
+        &samples[..written]
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "capturing \"{}\" ({}) as 48000 Hz 16-bit stereo",
+            self.name, self.format
+        )
+    }
+}
+
+/// Why a capture device could not be opened.
+enum OpenError {
+    /// The name picks out no device: asking again will not help.
+    NoSuchDevice(String),
+    /// Anything else, worth another try: a device that went away, a driver
+    /// that is still starting, a format that is busy for a moment.
+    TryAgain(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSuchDevice(why) | Self::TryAgain(why) => out.write_str(why),
+        }
+    }
+}
+
+/// Open a capture device, waiting for one to appear if need be.
+fn open_source(wanted: Option<&str>, stop: &Stop) -> Result<Option<Source>, String> {
+    let mut tries = 0u32;
+    loop {
+        if stop.is_stopped() {
+            return Ok(None);
+        }
+        match Source::open(wanted) {
+            Ok(source) => return Ok(Some(source)),
+            Err(OpenError::NoSuchDevice(why)) => return Err(why),
+            Err(error @ OpenError::TryAgain(_)) => {
+                // Once every ten seconds is enough to be told, and often
+                // enough to notice when it starts working.
+                if tries.is_multiple_of(10) {
+                    say!("cannot capture from a device: {error}; still trying");
+                }
+                tries = tries.wrapping_add(1);
+                win::wait_any(&[stop.handle()], LOOK_MS);
+            }
+        }
+    }
+}
+
+/// Capture the device's audio and send it until the process is stopped.
+fn capture(
+    socket: &UdpSocket,
+    to: SocketAddr,
+    wanted: Option<&str>,
+    counters: &Counters,
+    stop: &Stop,
+) -> Result<(), String> {
+    initialize_mta()
+        .ok()
+        .map_err(|error| format!("cannot start COM on the capture thread: {error}"))?;
+    let _mmcss = MmThread::audio();
+    let mut sender = Sender::new(socket, to, counters);
+
+    'device: loop {
+        let Some(mut source) = open_source(wanted, stop)? else {
+            return Ok(());
+        };
+        say!("{}", source.describe());
+        // A new device is a new stream: the receiver has never seen this one.
+        sender.restart();
+        let mut silent = 0u64;
+        let mut muted = false;
+        let mut last = Instant::now();
+
+        loop {
+            if stop.is_stopped() {
+                return Ok(());
+            }
+            let reason = win::wait_any(&[source.event(), stop.handle()], LOOK_MS);
+            if reason == Some(1) {
+                return Ok(());
+            }
+            if reason.is_none() {
+                // Nothing at all is playing: loopback then sends nothing, so
+                // silence has to be noticed by the absence of packets.
+                if !muted && last.elapsed() >= MUTE_AFTER {
+                    muted = true;
+                    say!("nothing is playing; not sending");
+                }
+                continue;
+            }
+            loop {
+                match source.read() {
+                    // Nothing left in the device.
+                    Ok(0) => break,
+                    Ok(frames) => {
+                        last = Instant::now();
+                        let samples = source.convert(frames);
+                        if samples.iter().all(|&sample| sample == 0) {
+                            silent += frames as u64;
+                            if !muted && silent >= MUTE_FRAMES {
+                                muted = true;
+                                say!("the audio is silent; not sending");
+                            }
+                        } else {
+                            silent = 0;
+                            if muted {
+                                muted = false;
+                                // The receiver will have stopped by now, so
+                                // start a stream it has not seen rather than
+                                // jump in one it is no longer following.
+                                sender.restart();
+                                say!("sending again");
+                            }
+                        }
+                        if muted {
+                            let packets = (samples.len() / 2 / PACKET_FRAMES) as u64;
+                            counters
+                                .tx_muted_packets
+                                .fetch_add(packets, Ordering::Relaxed);
+                        } else {
+                            sender.push(samples);
+                        }
+                    }
+                    Err(error) => {
+                        if error.device_gone() {
+                            counters.capture_reopens.fetch_add(1, Ordering::Relaxed);
+                            say!("the device went away; opening it again");
+                            continue 'device;
+                        }
+                        return Err(error.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Send a sine wave instead of the device's audio, for trying a receiver out
+/// without a sound source.
+fn tone(
+    socket: &UdpSocket,
+    to: SocketAddr,
+    hz: f32,
+    counters: &Counters,
+    stop: &Stop,
+) -> Result<(), String> {
+    let mut sender = Sender::new(socket, to, counters);
+    let mut samples = [0i16; PACKET_SAMPLES];
+    let mut phase = 0.0f64;
+    let step = std::f64::consts::TAU * hz as f64 / 48_000.0;
+    let started = Instant::now();
+    let mut sent = 0u64;
+    say!("sending a {hz} Hz test tone");
+
+    while !stop.is_stopped() {
+        // A sleep is not accurate enough to pace 5 ms packets, so the number
+        // that should have gone out by now is worked out from the clock and
+        // sent in one go. The receiver's buffer takes up the difference.
+        let due = (started.elapsed().as_secs_f64() * 200.0) as u64;
+        while sent < due {
+            if stop.is_stopped() {
+                return Ok(());
+            }
+            for frame in samples.as_chunks_mut::<2>().0 {
+                let value = (0.25 * phase.sin() * 32767.0) as i16;
+                frame[0] = value;
+                frame[1] = value;
+                phase += step;
+            }
+            phase %= std::f64::consts::TAU;
+            sender.push(&samples);
+            sent += 1;
+        }
+        win::wait_any(&[stop.handle()], 5);
+    }
+    Ok(())
+}
+
+/// Cuts the wire format into packets and holds the timeline that the receiver
+/// puts them back together with.
+struct Sender<'a> {
+    socket: &'a UdpSocket,
+    to: SocketAddr,
+    counters: &'a Counters,
+    /// The stream this epoch belongs to.
+    stream: u32,
+    seq: u32,
+    /// Frames sent since the start of the stream.
+    pos: u64,
+    /// Samples that do not fill a packet yet.
+    carry: [i16; PACKET_SAMPLES],
+    filled: usize,
+    datagram: [u8; MAX_DATAGRAM_LEN],
+    payload: [u8; MAX_PAYLOAD_LEN],
+}
+
+impl<'a> Sender<'a> {
+    fn new(socket: &'a UdpSocket, to: SocketAddr, counters: &'a Counters) -> Self {
+        Self {
+            socket,
+            to,
+            counters,
+            stream: new_stream_id(),
+            seq: 0,
+            pos: 0,
+            carry: [0; PACKET_SAMPLES],
+            filled: 0,
+            datagram: [0; MAX_DATAGRAM_LEN],
+            payload: [0; MAX_PAYLOAD_LEN],
+        }
+    }
+
+    /// Start a new epoch: a stream the receiver has not seen before, from
+    /// position zero. The receiver starts a fresh buffer on it, so a long
+    /// silence or a change of device costs one prebuffer and nothing else.
+    fn restart(&mut self) {
+        self.stream = new_stream_id();
+        self.seq = 0;
+        self.pos = 0;
+        self.filled = 0;
+    }
+
+    /// Send the audio as packets, keeping whatever does not fill one.
+    fn push(&mut self, samples: &[i16]) {
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let room = PACKET_SAMPLES - self.filled;
+            let take = room.min(rest.len());
+            self.carry[self.filled..self.filled + take].copy_from_slice(&rest[..take]);
+            self.filled += take;
+            rest = &rest[take..];
+            if self.filled == PACKET_SAMPLES {
+                self.send();
+                self.filled = 0;
+            }
+        }
+    }
+
+    /// Send the packet that fills the carry.
+    fn send(&mut self) {
+        for (at, sample) in self.carry.iter().enumerate() {
+            self.payload[2 * at..2 * at + 2].copy_from_slice(&sample.to_le_bytes());
+        }
+        let header = PacketHeader {
+            stream_id: self.stream,
+            seq: self.seq,
+            frame_pos: self.pos,
+            frames: PACKET_FRAMES as u16,
+        };
+        let len = protocol::encode(&mut self.datagram, &header, &self.payload);
+        match self.socket.send_to(&self.datagram[..len], self.to) {
+            Ok(_) => {
+                self.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .tx_bytes
+                    .fetch_add(len as u64, Ordering::Relaxed);
+            }
+            // The socket would not take it, so the packet is late: the
+            // receiver puts silence where it was. Its place in the timeline is
+            // still used up, so that the stream never falls behind the clock.
+            Err(_) => {
+                self.counters.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.pos += PACKET_FRAMES as u64;
+    }
+}
+
+/// A stream id that differs from the last one's. It only has to be different,
+/// not unguessable: it tells the receiver that this is a new stream.
+fn new_stream_id() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.subsec_nanos())
+        .unwrap_or(0);
+    let id = nanos.wrapping_mul(2_654_435_761) ^ std::process::id().wrapping_mul(0x9e37_79b9);
+    if id == 0 { 1 } else { id }
+}

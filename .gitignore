@@ -1,0 +1,7 @@
+/target/
+/src.zip
+/baseline-*.log
+/baseline-*.zip
+/scripts/*.log
+/scripts/*.log.*
+/reports/benchmark-results/*.tmp

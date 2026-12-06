@@ -1,0 +1,34 @@
+[package]
+name = "lanaudio"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight LAN audio streaming for Windows (WASAPI loopback -> UDP -> WASAPI shared mode)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "lanaudio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "LanAudio"
+path = "src/main.rs"
+
+[dependencies]
+wasapi = "0.28.0"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_Networking_WinSock",
+    "Win32_System_ProcessStatus",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
